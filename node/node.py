@@ -971,6 +971,33 @@ def _fork_tiebreak_winner(our_tip: str, their_tip: str) -> bool:
     first-seen. Equal hashes mean the same tip: keep ours (False)."""
     return str(their_tip or "") > str(our_tip or "")
 
+
+# R50 (noise-4): height-broadcast failure dedup, per miner per disconnect
+# episode. {miner_id: failures since the first log}. The first failure
+# per miner logs (exception kept to [:60] so the phrase stays greppable
+# -- the old [:16] cut "Cannot write to closing transport" mid-phrase);
+# repeats while the miner stays down are counted, not logged; the first
+# successful send after failures logs one recovery line. Entries are
+# popped on success, so the dict holds only miners currently failing.
+_HEIGHT_BCAST_FAILED = {}
+
+
+def _height_bcast_failed(tag, mid, exc):
+    """R50 (noise-4): first failure per miner per disconnect episode."""
+    _key = str(mid or "?")
+    _n = _HEIGHT_BCAST_FAILED.get(_key, 0)
+    if _n == 0:
+        logger.warning(f"[{tag}] height broadcast failed miner {_key[:16]}: {str(exc or '?')[:60]}")
+    _HEIGHT_BCAST_FAILED[_key] = _n + 1
+
+
+def _height_bcast_ok(tag, mid):
+    """R50 (noise-4): one recovery line when a failing miner sends OK."""
+    _key = str(mid or "?")
+    _n = _HEIGHT_BCAST_FAILED.pop(_key, None)
+    if _n:
+        logger.info(f"[{tag}] height broadcast recovered for miner {_key[:16]} after {_n} failed send(s)")
+
 def _gas_ceiling(gas_in) -> int:
     """GAS-USED-1 / v9.3: parse client-supplied gas with NO cap.
     --gas is a cap the sender chooses; there is no protocol max
@@ -1114,6 +1141,59 @@ SNAPSHOT_RETRY_COOLDOWN = 60
 # itself single-flight (R34-a), so concurrent fallbacks for one
 # key generate it once.
 _R37_POOL_WAIT_S = 5
+# R48 (F1): second-stage pool-wait cap (seconds) for _ensure_maze_cached.
+# Measured on this cell, warm pool: size 20 = 13.8 s, size 26 = 36.2 s
+# (unloaded); contended pool batches took 125-145 s (R37 run 7). The 5 s
+# first stage only reports slowness; the caller then keeps awaiting the
+# SAME shielded pool task (no duplicate generation, no GIL thread) up to
+# this cap, which matches _R37_SYNC_IMPORT_DEFER_CAP_S (300 s): the sync
+# loop defers its snapshot exactly that long while an import/verify holds
+# the lock, so the snapshot fires as designed if the pool ever exceeds
+# it. Only past the cap does the GIL-bound thread fallback run, as a
+# last-resort liveness path. Awaiting a pool future never blocks the
+# event loop - the loop stays free for handshakes/probes while waiting.
+_R48_POOL_WAIT_CAP_S = 300
+# R52 (POOL-WEDGE-1): second-stage pool-wait cap (seconds) for SMALL
+# mazes in _ensure_maze_cached. Live (2026-11-30): the pool delivered
+# exactly one maze (66.6 s) then stopped delivering entirely - no
+# "pre-warm done", no failure, no rebuild - while a registering miner
+# waits 240 s and the node waited 300 s before its in-process fallback,
+# so the miner gave up first, every time. A small maze (registration
+# size 5, early catch-growth 6-10) generates in-process in under ~1 s
+# solo, so waiting 300 s on a wedged pool is pure loss.
+# R53 (POOL-FAST-1): cap cut 90 -> 5 (total wait 5 s first stage + 5 s
+# cap = 10 s). Live R52 (2026-11-30 22:25-22:28): the pool workers keep
+# DYING on Windows ("A process in the process pool was terminated
+# abruptly", "OSError: [WinError 6] The handle is invalid"), so every
+# maze growth waited 67 s for the fallback and the miner made ~1 step
+# per minute. A healthy pool delivers a small maze in 2-3 s (inside the
+# 5 s first stage), so a 5 s cap still lets a healthy pool win; a dead
+# pool falls back at 10 s total and the miner keeps moving. The pool is
+# KEPT (Xaver's call: it is what lets the node handle many miners at
+# once; going back to in-process-only would re-choke the node under
+# load) - the fallback is just fast now. Large mazes keep the 300 s cap
+# (in-process is 13-36 s solo at sizes 20/26 and the sync defer cap is
+# 300 s - see _R48_POOL_WAIT_CAP_S).
+# R54 (POOL-FAST-2): cap cut 5 -> 2 (total wait 5 s first stage + 2 s
+# cap = 7 s) and the small-maze limit raised 10 -> 20. Live R53
+# (2026-11-30 23:00): B_genius's maze is size 13, past the old limit
+# of 10, so its growths used the 300 s large-maze cap and the pool
+# took 40-120 s to deliver them. A size-20 maze still generates
+# in-process in ~15 s worst case, and a healthy pool delivers in
+# 2-3 s, so a 2 s cap still lets a healthy pool win.
+_R52_SMALL_MAZE_POOL_CAP_S = 2
+_R52_SMALL_MAZE_MAX_SIZE = 20
+# R49 (fix 8b): slice (seconds) for the stale-aware pre-lock pre-warm
+# wait in _r49_prewarm_before_import. Between slices the waiter
+# re-checks whether the awaited batch went stale (snapshot landed
+# mid-pre-warm); 2 s bounds the overshoot after staleness.
+_R49_FIX8B_SLICE_S = 2.0
+# R48 (F2): per-tick bound on mazes processed by _shrink_and_ghost_chase.
+# Each stepped maze costs one BFS plus two synchronous sqlite roundtrips
+# under the global _sqlite_lock, so an unbounded tick is unbounded loop
+# time that grows with the eligible-maze count (live: 1-3 s early in the
+# log, 8-16 s later). 4 keeps a tick well under a second even at size 26.
+_R48_GHOST_TICK_MAX_MAZES = 4
 # R37 (F5): cap (seconds) on how long the sync loop defers its
 # snapshot fallback while an import/verify holds _import_lock.
 # Set from CONTENDED measurements, not solo ones. Run 7 (the
@@ -1351,6 +1431,13 @@ MSG_HANDSHAKE, MSG_PING, MSG_PONG, MSG_GET_BLOCKS, MSG_BLOCKS, MSG_NEW_BLOCK, MS
 MSG_NEW_MOVE = 0x11
 MSG_GET_SNAPSHOT = 0x12
 MSG_SNAPSHOT = 0x13
+# R50-LOTTERY-1: foreign-miner lottery. MSG_MAZE_REG gossips a
+# host-signed maze registration (host -> peers) so every node can
+# see every eligible maze; MSG_SIGN_REQ/RESP relay a signing
+# request to the winner's host node (producer -> host -> miner).
+MSG_MAZE_REG = 0x14
+MSG_SIGN_REQ = 0x15
+MSG_SIGN_RESP = 0x16
 
 GENESIS_FILE = "genesis.json"
 _node_genesis_hash = ""
@@ -5545,7 +5632,15 @@ class Database:
         async def __aenter__(self):
             if self._db.db_type == "sqlite":
                 if not _sqlite_in_tx.get():
+                    _r50_aq0 = time.monotonic()
                     await self._db._sqlite_lock.acquire()
+                    _r50_aq_dt = time.monotonic() - _r50_aq0
+                    if _r50_aq_dt > 2.0:
+                        try:
+                            _r50_tn = asyncio.current_task().get_name() if asyncio.current_task() is not None else "?"
+                        except Exception:
+                            _r50_tn = "?"
+                        logger.warning(f"[R50-STAGE-TIME] _sqlite_lock acquire waited {_r50_aq_dt:.1f}s (task={_r50_tn})")
                     _sqlite_in_tx.set(True)
                     self._db.conn.execute("BEGIN IMMEDIATE")
                     self._nested = False
@@ -10100,6 +10195,18 @@ def sparse_to_dense(sparse: SparseMaze) -> list:
         maze[z][y][x] = True
     return maze
 
+def dense_to_open_list(maze) -> list:
+    """R54 (SPARSE-WIRE-1): compact wire form of a dense maze - the open
+    cells as [x, y, z] triples. The maze is ~65% walls, so a walls list
+    is BIGGER than the dense array (measured: sparse-walls JSON is
+    13-23% larger than dense); the open cells are the minority (~35%)
+    and about half the dense JSON size. The miner rebuilds the identical
+    dense maze from this list (all walls, then clear the open cells).
+    """
+    size = len(maze)
+    return [[x, y, z] for z in range(size) for y in range(size) for x in range(size)
+            if not maze[z][y][x]]
+
 class Maze3DGenerator:
     @staticmethod
     def generate(seed: str, size: int, density: float = WALL_DENSITY_3D) -> List[List[List[bool]]]:
@@ -10316,6 +10423,91 @@ def _seal_ts_log_due(key: str) -> bool:
         return True
 
 
+_MAZE_BIT_MASKS = {}
+
+def _maze_bit_masks(size):
+    # R51-IMPORT-1: per-axis boundary masks for the bitset BFS below,
+    # cached by size (they depend only on size). Bit i = cell
+    # (x, y, z) with i = (z*size+y)*size+x; NOT_X0 has the bits whose
+    # x > 0, etc. A shift that lands on a masked-out bit crossed a
+    # maze boundary and is not a real neighbour move.
+    got = _MAZE_BIT_MASKS.get(size)
+    if got is not None:
+        return got
+    not_x0 = not_xmax = not_y0 = not_ymax = not_z0 = not_zmax = 0
+    for z in range(size):
+        for y in range(size):
+            for x in range(size):
+                b = 1 << ((z * size + y) * size + x)
+                if x > 0:
+                    not_x0 |= b
+                if x < size - 1:
+                    not_xmax |= b
+                if y > 0:
+                    not_y0 |= b
+                if y < size - 1:
+                    not_ymax |= b
+                if z > 0:
+                    not_z0 |= b
+                if z < size - 1:
+                    not_zmax |= b
+    got = (not_x0, not_xmax, not_y0, not_ymax, not_z0, not_zmax)
+    _MAZE_BIT_MASKS[size] = got
+    return got
+
+def _wall_keeps_connected_bits(open_wo_c, size, x, y, z, masks):
+    # R51-IMPORT-1: the Maze3DGenerator._wall_keeps_connected
+    # articulation predicate, evaluated by bitset BFS over an int
+    # bitmask of open cells (candidate wall cell already cleared).
+    # Bit-identical decision: this test consumes no RNG, so the
+    # generation RNG stream is untouched; walling disconnects the
+    # open graph iff the candidate cell is an articulation point,
+    # iff its open neighbours fall in different components of the
+    # graph without it. The old BFS returns True iff every other
+    # open neighbour is reachable from the first; this BFS returns
+    # True iff all open neighbours end up in one component (same
+    # predicate), and False iff the frontier empties first (same
+    # predicate). Returns None when the cell has no open neighbours:
+    # the old code falls back to a full is_connected check there,
+    # and the caller does the same (that case cannot occur in a
+    # connected maze whose start and goal are open and distinct).
+    c = (z * size + y) * size + x
+    nbrs = []
+    if x > 0 and (open_wo_c >> (c - 1)) & 1:
+        nbrs.append(c - 1)
+    if x < size - 1 and (open_wo_c >> (c + 1)) & 1:
+        nbrs.append(c + 1)
+    if y > 0 and (open_wo_c >> (c - size)) & 1:
+        nbrs.append(c - size)
+    if y < size - 1 and (open_wo_c >> (c + size)) & 1:
+        nbrs.append(c + size)
+    if z > 0 and (open_wo_c >> (c - size * size)) & 1:
+        nbrs.append(c - size * size)
+    if z < size - 1 and (open_wo_c >> (c + size * size)) & 1:
+        nbrs.append(c + size * size)
+    if not nbrs:
+        return None
+    if len(nbrs) == 1:
+        return True
+    targets = 0
+    for n in nbrs[1:]:
+        targets |= (1 << n)
+    visited = 1 << nbrs[0]
+    frontier = visited
+    not_x0, not_xmax, not_y0, not_ymax, not_z0, not_zmax = masks
+    sq = size * size
+    while frontier:
+        if visited & targets == targets:
+            return True
+        nxt = (((frontier << 1) & not_x0) | ((frontier >> 1) & not_xmax)
+               | ((frontier << size) & not_y0) | ((frontier >> size) & not_ymax)
+               | ((frontier << sq) & not_z0) | ((frontier >> sq) & not_zmax))
+        nxt &= open_wo_c
+        nxt &= ~visited
+        visited |= nxt
+        frontier = nxt
+    return False
+
 def _generate_maze_pure(seed_hex: str, size: int, density_ppm: int, turb_ppm: int) -> SparseMaze:
     """R31 (F11): the pure maze-generation body of
     PoSWConsensus._generate_deterministic_maze, extracted verbatim
@@ -10385,6 +10577,42 @@ def _generate_maze_pure(seed_hex: str, size: int, density_ppm: int, turb_ppm: in
         maze[size - 1][size - 1][size - 1] = False
         _r35_open = size * size * size
 
+    # R51-IMPORT-1: bitmask mirror of the dense maze (bit set iff the
+    # cell is open), kept in sync with the two wall loops below, plus
+    # the per-size boundary masks. The articulation test runs on this
+    # mirror instead of the tuple/set BFS; the dense maze stays the
+    # source of truth for everything else (carve, RNG, final
+    # connectivity check, sparse conversion).
+    _r51_masks = _maze_bit_masks(size)
+    _r51_open_bits = 0
+    for _r51_z in range(size):
+        for _r51_y in range(size):
+            for _r51_x in range(size):
+                if not maze[_r51_z][_r51_y][_r51_x]:
+                    _r51_open_bits |= (1 << ((_r51_z * size + _r51_y) * size + _r51_x))
+
+    def _r51_try_wall(x, y, z):
+        # Tentatively wall (x, y, z) in the dense maze and in the
+        # bitmask mirror, and run the R51 bitset articulation test
+        # (same predicate as _wall_keeps_connected, no RNG). On
+        # keep, the mirror keeps the wall (bit cleared) and the
+        # caller drops the running open count; on reject, the dense
+        # cell is restored and the mirror is untouched. The
+        # no-open-neighbour case falls back to the old function
+        # with the wall placed, exactly as before.
+        nonlocal _r51_open_bits
+        _r51_c = (z * size + y) * size + x
+        maze[z][y][x] = True
+        _r51_open_wo_c = _r51_open_bits & ~(1 << _r51_c)
+        _r51_r = _wall_keeps_connected_bits(_r51_open_wo_c, size, x, y, z, _r51_masks)
+        if _r51_r is None:
+            _r51_r = Maze3DGenerator._wall_keeps_connected(maze, size, x, y, z)
+        if not _r51_r:
+            maze[z][y][x] = False
+            return False
+        _r51_open_bits = _r51_open_wo_c
+        return True
+
     density_ratio = max(0.25, min(0.90, density_ppm / 1_000_000.0))
     open_cells = [(x, y, z) for z in range(size) for y in range(size) for x in range(size)
                    if not maze[z][y][x] and (x, y, z) not in ((0,0,0), (size-1,size-1,size-1))]
@@ -10393,14 +10621,10 @@ def _generate_maze_pure(seed_hex: str, size: int, density_ppm: int, turb_ppm: in
         open_cells[i], open_cells[j] = open_cells[j], open_cells[i]
     extra = int(len(open_cells) * density_ratio)
     for x, y, z in open_cells[:extra]:
-        maze[z][y][x] = True
-        # R35 (N2): articulation test instead of a full BFS +
-        # recount per attempt (bit-identical decision — see
-        # _wall_keeps_connected). On keep, the running open count
-        # drops by one (N2b).
-        if not Maze3DGenerator._wall_keeps_connected(maze, size, x, y, z):
-            maze[z][y][x] = False
-        else:
+        # R51-IMPORT-1: bitset articulation test (same decision as
+        # the old _wall_keeps_connected call; see _r51_try_wall).
+        # On keep, the running open count drops by one (N2b).
+        if _r51_try_wall(x, y, z):
             _r35_open -= 1
 
     corridor_threshold = 2
@@ -10419,12 +10643,9 @@ def _generate_maze_pure(seed_hex: str, size: int, density_ppm: int, turb_ppm: in
                         run += 1
                         if run >= corridor_threshold and rng.randbelow(100) < corridor_chance:
                             if (x, y, z) not in [(0, 0, 0), (size-1, size-1, size-1)]:
-                                maze[z][y][x] = True
-                                # R35 (N2/N2b): articulation test;
+                                # R51-IMPORT-1: bitset articulation test;
                                 # running open count drops by one on keep.
-                                if not Maze3DGenerator._wall_keeps_connected(maze, size, x, y, z):
-                                    maze[z][y][x] = False
-                                else:
+                                if _r51_try_wall(x, y, z):
                                     _r35_open -= 1
                                 run = 0
                     else:
@@ -10449,6 +10670,13 @@ def _maze_gen_worker(key):
     (key, SparseMaze)."""
     seed_hex, size, density_ppm, turb_ppm = key
     return key, _generate_maze_pure(seed_hex, size, density_ppm, turb_ppm)
+
+class _R50RelayTimeoutError(TimeoutError):
+    """A relayed signing request timed out AFTER the host confirmed
+    delivery (the host's miner was silent 50 s). The producer's
+    timeout branch reads this type to tell it from a plain 60 s
+    wait_for timeout (no reply from the host at all)."""
+
 
 class PoSWConsensus:
     DIRS = DIRS_3D
@@ -10538,6 +10766,12 @@ class PoSWConsensus:
         # R35 (N1): per-maze count of ghost steps skipped because
         # the per-maze lock was held (see _ghost_step_apply).
         self._ghost_step_lock_skips: Dict[str, int] = {}
+        # R48 (F2): round-robin cursor for the per-tick ghost-chase bound
+        # (see _shrink_and_ghost_chase). Mazes skipped by the bound keep
+        # their movenonce gate and are stepped on a later tick.
+        self._r48_ghost_tick_cursor = 0
+        # R48 (F1): pool warm-up runs once (see _warm_maze_pool).
+        self._r48_maze_pool_warmed = False
 
         self._maze_cache: OrderedDict = OrderedDict()
         self._maze_cache_max = 256
@@ -10929,9 +11163,23 @@ class PoSWConsensus:
             _r34_k = (row["seed"], size, int(row["walldensityppm"]), int(row["turbulenceppm"]))
             _r34_hit = _r34_k in self._maze_cache
             _r34_t0 = time.monotonic()
-            maze = await loop.run_in_executor(
-                None, self._generate_deterministic_maze,
-                row["seed"], size, int(row["walldensityppm"]), int(row["turbulenceppm"]), self.node.height)
+            if _r34_hit:
+                # R43: cache hit - read directly, never queue behind
+                # the executor. A cached maze was taking 25s+ in the
+                # saturated executor queue even though the lookup
+                # itself is a dict get; serving a move must not wait
+                # on generation work.
+                maze = self._maze_cache.get(_r34_k)
+                if maze is None:
+                    maze = await self._ensure_maze_cached(
+                        row["seed"], size, int(row["walldensityppm"]), int(row["turbulenceppm"]))
+            else:
+                # R43: cache miss - pool-first (true parallelism)
+                # via _ensure_maze_cached, not the GIL-bound thread
+                # pool. Falls back to in-process generation only if
+                # the pool did not fill the cache.
+                maze = await self._ensure_maze_cached(
+                    row["seed"], size, int(row["walldensityppm"]), int(row["turbulenceppm"]))
             _r34_dt = time.monotonic() - _r34_t0
             if _r34_dt > 1.0:
                 logger.info(f"[R34] per-move gen size={size} hit={_r34_hit} took {_r34_dt:.1f}s")
@@ -11050,9 +11298,10 @@ class PoSWConsensus:
                 _r34_ck = (new_params["seed"], new_params["size"], new_params["walldensityppm"], new_params["turbulenceppm"])
                 _r34_chit = _r34_ck in self._maze_cache
                 _r34_ct0 = time.monotonic()
-                new_maze = await loop.run_in_executor(
-                    self._move_executor, self._generate_deterministic_maze,
-                    new_params["seed"], new_params["size"], new_params["walldensityppm"], new_params["turbulenceppm"], self.node.height)
+                # R43: pool-first via _ensure_maze_cached (true
+                # parallelism), not the GIL-bound thread pool.
+                new_maze = await self._ensure_maze_cached(
+                    new_params["seed"], new_params["size"], new_params["walldensityppm"], new_params["turbulenceppm"])
                 _r34_cdt = time.monotonic() - _r34_ct0
                 if _r34_cdt > 1.0:
                     logger.info(f"[R34] catch gen size={new_params['size']} hit={_r34_chit} took {_r34_cdt:.1f}s")
@@ -11357,10 +11606,9 @@ class PoSWConsensus:
         new_turb = int(row.get("turbulenceppm", 0)) + shrink_amount * 8000
         move_nonce = int(row.get("movenonce", 0))
         seed = eth_keccak(b"SHRINKGHOSTV2" + bytes.fromhex(row["mazeroot"]) + move_nonce.to_bytes(8, "big") + new_size.to_bytes(4, "big")).hex()
-        loop = asyncio.get_event_loop()
-        new_maze = await loop.run_in_executor(
-            self._move_executor,
-            self._generate_deterministic_maze, seed, new_size, new_density, new_turb, self.node.height)
+        # R43: pool-first via _ensure_maze_cached (true
+        # parallelism), not the GIL-bound thread pool.
+        new_maze = await self._ensure_maze_cached(seed, new_size, new_density, new_turb)
         root_seed = bytes.fromhex(seed)
         new_spawn = self._select_open_cell(new_maze, root_seed)
         new_goal = self._select_open_cell(new_maze, root_seed, exclude=new_spawn)
@@ -11479,9 +11727,63 @@ class PoSWConsensus:
         lazily. Spawn (following the VM pool pattern) so workers
         start from a clean interpreter; max 4 workers. A broken
         pool is rebuilt on next use."""
+        # R52 (POOL-WEDGE-1): if a previous _ensure_maze_cached timed
+        # out on the pool (it did not deliver within the cap), the pool
+        # is wedged - drop it and build a fresh one on next use, so a
+        # wedged pool cannot strand every later key. Rate-limited to
+        # one rebuild per 60 s so a persistently wedged pool cannot
+        # rebuild-storm. The old pool is shut down without waiting;
+        # _prewarm tasks still pending on it fail into their own
+        # fallback (in-process), they do not hang.
+        if getattr(self, "_r52_pool_wedged", False):
+            _r52_now = time.monotonic()
+            _r52_last = getattr(self, "_r52_last_pool_rebuild", None)
+            if _r52_last is None or _r52_now - _r52_last >= 60.0:
+                self._r52_last_pool_rebuild = _r52_now
+                self._r52_pool_wedged = False
+                _r52_old = getattr(self, "_maze_pool", None)
+                if _r52_old is not None:
+                    try:
+                        _r52_old.shutdown(wait=False, cancel_futures=True)
+                    except Exception:
+                        pass
+                    self._maze_pool = None
+                logger.warning("[R52] maze pool wedged - rebuilding (fresh workers)")
         if getattr(self, "_maze_pool", None) is None:
             self._maze_pool = ProcessPoolExecutor(max_workers=4, mp_context=mp.get_context("spawn"))
         return self._maze_pool
+
+    async def _warm_maze_pool(self):
+        """R48 (F1): warm the maze process pool once, in the
+        background, at production_loop start. ProcessPoolExecutor
+        spawns workers lazily on first submit, and each spawn
+        worker must import this 26k-line module (3.4 s import on
+        this cell; first submit measured 2.88 s for a size-6 maze
+        that takes 0.02 s warm) - so the first real generation
+        always raced the 5 s pool wait against worker start-up
+        and usually lost it. Four throwaway size-6 generations
+        (distinct dummy seeds, one per worker) force all 4
+        workers up before any real key needs them; the dummy
+        results are discarded, never cached. Runs once; any
+        failure only logs (first real use still creates the
+        pool lazily exactly as before). Generation itself is
+        untouched - same worker, same function, same maze."""
+        if getattr(self, "_r48_maze_pool_warmed", False):
+            return
+        self._r48_maze_pool_warmed = True
+        try:
+            _pool = self._get_maze_pool()
+            _loop = asyncio.get_running_loop()
+            _t0 = time.monotonic()
+            await asyncio.gather(
+                *[_loop.run_in_executor(
+                    _pool, _maze_gen_worker,
+                    (f"{_i:02x}" * 32, 6, 500000, 100000))
+                  for _i in range(4)],
+                return_exceptions=True)
+            logger.info(f"[R48] maze pool warmed: 4 workers in {time.monotonic() - _t0:.1f}s")
+        except Exception as _e:
+            logger.warning(f"[R48] maze pool warm-up failed ({_e}) - first real use still creates the pool lazily")
 
     async def _prewarm_mazes(self, keys):
         """R31 (F11): generate the mazes verify will need,
@@ -11548,13 +11850,31 @@ class PoSWConsensus:
                 _r37_resolve_mine()
                 raise
             for _k, _r in zip(_mine, _results):
-                if isinstance(_r, Exception):
-                    logger.warning(f"[Verify] pre-warm failed for {_k}: {_r} — generating sequentially")
+                # R54 (CANCELLED-1): CancelledError is a BaseException,
+                # not an Exception (Python 3.8+), so the old check let
+                # it fall through to the unpack below and raised
+                # "cannot unpack non-iterable CancelledError object"
+                # whenever the pool was rebuilt mid-pre-warm. Treat it
+                # as a failure (retry in pool) like any other error.
+                if isinstance(_r, BaseException):
+                    # R48 (F1): retry in the process pool, never
+                    # in-process on the event loop: _generate_maze_pure
+                    # is pure-Python CPU work (size 26: ~36 s warm in
+                    # the pool) and calling it here froze the loop
+                    # for the whole generation. Same worker, same
+                    # function, same maze - only the venue changes.
+                    # On retry failure the key stays uncached;
+                    # _ensure_maze_cached still covers it.
+                    logger.warning(f"[Verify] pre-warm failed for {_k}: {_r} — retrying in pool")
                     try:
-                        _sparse = _generate_maze_pure(_k[0], _k[1], _k[2], _k[3])
+                        _key2, _sparse = await _loop.run_in_executor(_pool, _maze_gen_worker, _k)
                     except Exception as _e2:
-                        logger.warning(f"[Verify] pre-warm sequential fallback failed for {_k}: {_e2}")
+                        logger.warning(f"[Verify] pre-warm pool retry failed for {_k}: {_e2}")
                         continue
+                    if len(self._maze_cache) >= self._maze_cache_max:
+                        self._maze_cache.popitem(last=False)
+                    self._maze_cache[_key2] = _sparse
+                    continue
                     if len(self._maze_cache) >= self._maze_cache_max:
                         self._maze_cache.popitem(last=False)
                     self._maze_cache[_k] = _sparse
@@ -11564,24 +11884,35 @@ class PoSWConsensus:
                     self._maze_cache.popitem(last=False)
                 self._maze_cache[_key2] = _sparse
         except Exception as _e:
-            logger.warning(f"[Verify] pre-warm pool failed ({_e}) — generating sequentially")
+            logger.warning(f"[Verify] pre-warm pool failed ({_e}) — rebuilding pool and retrying there")
             if getattr(self, "_maze_pool", None) is not None:
                 try:
                     self._maze_pool.shutdown(wait=False, cancel_futures=True)
                 except Exception:
                     pass
                 self._maze_pool = None
-            for _k in _mine:
-                if _k in self._maze_cache:
-                    continue
-                try:
-                    _sparse = _generate_maze_pure(_k[0], _k[1], _k[2], _k[3])
-                except Exception as _e2:
-                    logger.warning(f"[Verify] pre-warm sequential fallback failed for {_k}: {_e2}")
-                    continue
-                if len(self._maze_cache) >= self._maze_cache_max:
-                    self._maze_cache.popitem(last=False)
-                self._maze_cache[_k] = _sparse
+            # R48 (F1): the pool itself failed, so rebuild it and retry
+            # each key in the FRESH pool - never in-process on the loop
+            # (see the per-result retry above). A key whose retry also
+            # fails stays uncached; _ensure_maze_cached still covers it.
+            try:
+                _r48_pool2 = self._get_maze_pool()
+            except Exception as _e3:
+                logger.warning(f"[Verify] pre-warm pool rebuild failed ({_e3}) — keys stay uncached")
+                _r48_pool2 = None
+            if _r48_pool2 is not None:
+                _r48_loop2 = asyncio.get_running_loop()
+                for _k in _mine:
+                    if _k in self._maze_cache:
+                        continue
+                    try:
+                        _key2, _sparse = await _r48_loop2.run_in_executor(_r48_pool2, _maze_gen_worker, _k)
+                    except Exception as _e2:
+                        logger.warning(f"[Verify] pre-warm pool retry failed for {_k}: {_e2}")
+                        continue
+                    if len(self._maze_cache) >= self._maze_cache_max:
+                        self._maze_cache.popitem(last=False)
+                    self._maze_cache[_key2] = _sparse
 
         # R37 (F1): resolve this call's own futures (waiters proceed
         # even on a cache miss - verify falls back to in-process
@@ -11657,25 +11988,74 @@ class PoSWConsensus:
         # for every other waiter. With shield the pool keeps
         # generating in the background and fills the cache when
         # done; the key is never claimed twice - the timeout is on
-        # WAITING for the pool, not on claiming it. On timeout (or
-        # any pool-wait error) fall through to the cache check and
-        # then to in-process generation exactly as before.
+        # WAITING for the pool, not on claiming it.
+        # R48 (F1): the 5 s wait above is only the FIRST stage now.
+        # Measured (this cell, warm pool): size 20 = 13.8 s, size 26 =
+        # 36.2 s - no 5 s wait can ever win for a real maze, and the
+        # old code then generated the SAME key a second time in a
+        # GIL-bound thread while the pool kept running: duplicate CPU
+        # on few shared CPUs, and the thread starved the event loop
+        # for the whole generation (live: size 6 took 19-38 s vs
+        # 0.02 s solo). Now a first-stage timeout only logs, and the
+        # caller keeps awaiting the SAME shielded pool task up to
+        # _R48_POOL_WAIT_CAP_S (300 s = the sync defer cap, so the
+        # snapshot still fires as designed if the pool ever exceeds
+        # it). Awaiting a pool future never blocks the loop. The
+        # GIL-bound thread path survives ONLY past the cap, as a
+        # last-resort liveness path - it is no longer the routine
+        # path. Maze bytes are identical either way (same pure
+        # function, same key); only the venue changes.
         _r37_task = asyncio.create_task(self._prewarm_mazes([_key]))
         self._prewarm_tasks.add(_r37_task)
         _r37_task.add_done_callback(self._prewarm_task_done)
+        _r48_pool_timed_out = False
         try:
             await asyncio.wait_for(asyncio.shield(_r37_task), timeout=_R37_POOL_WAIT_S)
         except asyncio.TimeoutError:
-            logger.warning(f"[R37] pool slow for maze size={_key[1]} seed={_key[0][:16]} - waited {_R37_POOL_WAIT_S}s, generating in-process (pool keeps running in background)")
+            logger.warning(f"[R48] pool slow for maze size={_key[1]} seed={_key[0][:16]} - waited {_R37_POOL_WAIT_S}s, still waiting on pool (no duplicate in-process generation)")
+            _r48_pool_timed_out = True
         except Exception as _r37_e:
             logger.warning(f"[R37] pool wait failed for maze size={_key[1]} seed={_key[0][:16]} ({_r37_e}) - generating in-process")
         _cached = self._maze_cache.get(_key)
         if _cached is not None:
             return _cached
+        if _r48_pool_timed_out:
+            # R48 (F1): second stage - keep waiting on the pool.
+            # R52 (POOL-WEDGE-1): the cap is size-dependent. A small
+            # maze (registration / early growth) is fast in-process
+            # (<1 s solo), so a pool that has not delivered one in 90 s
+            # is wedged, not slow - fall back now, inside the miner's
+            # 240 s budget, instead of at 300 s after the miner gave
+            # up. Large mazes keep the 300 s cap (see _R48_POOL_WAIT_CAP_S).
+            _r52_cap = _R52_SMALL_MAZE_POOL_CAP_S if size <= _R52_SMALL_MAZE_MAX_SIZE else _R48_POOL_WAIT_CAP_S
+            try:
+                await asyncio.wait_for(asyncio.shield(_r37_task), timeout=_r52_cap)
+            except asyncio.TimeoutError:
+                logger.warning(f"[R52] pool still not done for maze size={_key[1]} seed={_key[0][:16]} after {_r52_cap}s - last-resort in-process generation (pool marked wedged, will rebuild on next use)")
+                self._r52_pool_wedged = True
+                self._r52_pool_wedged_at = time.monotonic()
+            except Exception as _r37_e2:
+                logger.warning(f"[R37] pool wait failed for maze size={_key[1]} seed={_key[0][:16]} ({_r37_e2}) - generating in-process")
+            _cached = self._maze_cache.get(_key)
+            if _cached is not None:
+                return _cached
+        logger.warning(f"[R50-STAGE-TIME] last-resort in-process maze generation for size={size} seed={str(seed_hex)[:16]} (pool did not deliver; runs GIL-bound in the move executor)")
         _loop = asyncio.get_running_loop()
-        return await _loop.run_in_executor(
+        _r50_lr0 = time.monotonic()
+        _r50_lr = await _loop.run_in_executor(
             self._move_executor, self._generate_deterministic_maze,
             seed_hex, size, density_ppm, turb_ppm, self.node.height)
+        logger.warning(f"[R50-STAGE-TIME] last-resort in-process maze generation done size={size} seed={str(seed_hex)[:16]} took {time.monotonic() - _r50_lr0:.1f}s")
+        # R52 (POOL-WEDGE-1): cache the fallback result. Before R52 the
+        # fallback returned the maze without caching it, so a re-registering
+        # miner (same key) waited on the wedged pool all over again, and
+        # every catch-growth for the same key re-generated it. The maze is
+        # deterministic (same key -> same maze either way), so caching it
+        # is correct and makes the next call for this key a cache hit.
+        if len(self._maze_cache) >= self._maze_cache_max:
+            self._maze_cache.popitem(last=False)
+        self._maze_cache[_key] = _r50_lr
+        return _r50_lr
     def get_state(self, miner_id: str) -> Optional[dict]:
         return getattr(self, '_cached_states', {}).get(miner_id)
 
@@ -11763,11 +12143,13 @@ class PoSWConsensus:
                 if not _need and (_px, _py, _pz) == (_gx, _gy, _gz):
                     _need = True
                 if not _need:
-                    loop_h = asyncio.get_event_loop()
-                    _maze_h = await loop_h.run_in_executor(
-                        self._move_executor, self._generate_deterministic_maze,
-                        row["seed"], _sz, int(row["walldensityppm"]),
-                        int(row["turbulenceppm"]), self.node.height)
+                    # R44: pool-first via _ensure_maze_cached
+                    # (same deterministic maze, bit-identical) -
+                    # the self-heal check must not generate
+                    # in-process on the GIL-bound thread pool on
+                    # every re-registration.
+                    _maze_h = await self._ensure_maze_cached(
+                        row["seed"], _sz, int(row["walldensityppm"]), int(row["turbulenceppm"]))
                     # Both cells must be open - otherwise the BFS from spawn
                     # can never reach goal ("No path to goal").
                     if _maze_h[_pz][_py][_px] or _maze_h[_gz][_gy][_gx]:
@@ -11777,11 +12159,10 @@ class PoSWConsensus:
                         if _step[0] is None:
                             _need = True
                 if _need:
-                    loop_h = asyncio.get_event_loop()
-                    _maze_h = await loop_h.run_in_executor(
-                        self._move_executor, self._generate_deterministic_maze,
-                        row["seed"], _sz, int(row["walldensityppm"]),
-                        int(row["turbulenceppm"]), self.node.height)
+                    # R44: pool-first via _ensure_maze_cached
+                    # (same deterministic maze, bit-identical).
+                    _maze_h = await self._ensure_maze_cached(
+                        row["seed"], _sz, int(row["walldensityppm"]), int(row["turbulenceppm"]))
                     _seed_b = bytes.fromhex(row["seed"])
                     _new_spawn = self._select_spawn(
                         _maze_h, (_px, _py, _pz) if (_inb(_px) and _inb(_py) and _inb(_pz)) else None,
@@ -11809,10 +12190,12 @@ class PoSWConsensus:
             return row
         seed = eth_keccak(b"MCXPOGSEEDV1" + maze_id.encode()).hex()
         loop = asyncio.get_event_loop()
-        maze = await loop.run_in_executor(
-            self._move_executor,
-            self._generate_deterministic_maze, seed, MIN_MAZE_SIZE, MIN_WALL_DENSITY_PPM, 0, self.node.height
-        )
+        # WSREG-FIX-1: pool-first -- the GIL-bound thread pool
+        # starved the event loop under flood load (R50: ping RTTs
+        # 20-40 s, loop lag 5.7/6.4 s). Same deterministic maze
+        # bytes via _ensure_maze_cached; no check skipped.
+        maze = await self._ensure_maze_cached(
+            seed, MIN_MAZE_SIZE, MIN_WALL_DENSITY_PPM, 0)
         root = self._calculate_maze_root(maze)
         spawn = self._select_spawn(maze, None, bytes.fromhex(seed))
         goal = self._select_open_cell(maze, bytes.fromhex(seed), exclude=spawn)
@@ -11874,10 +12257,35 @@ class PoSWConsensus:
                         break
                 if not _anchor:
                     continue
+                # R50-STAGE-CERT-CACHE-1: reuse the certificate
+                # generated for this epoch on an earlier staging instead
+                # of regenerating it (pure-Python threshold BLS, ~8.6 s
+                # CPU, 270-441 s wall under flood load, synchronous in
+                # the event loop). Every cert input is a function of
+                # the epoch (root fixed once the epoch is complete,
+                # anchor = hash of block _end, chain/committee/DKG
+                # fixed), so the cert is the same on every call for
+                # the epoch; the cached copy was verified at
+                # generation time. Flat dict of scalars, so dict()
+                # copies it fully. Per-process memory only.
+                _r50_cache = getattr(self, "_r50_cert_cache", None)
+                if _r50_cache is None:
+                    _r50_cache = self._r50_cert_cache = {}
+                if _epoch in _r50_cache:
+                    _cert = dict(_r50_cache[_epoch])
+                    self._r50_last_cert_gen_s = 0.0
+                    self._pending_svf_certificates = [_cert]
+                    logger.info(f"[SVF] block {block_id}: reused cached certificate for epoch {_epoch}")
+                    return
+                _r50_cg0 = time.monotonic()
                 _cert = _svf_committee_generate_certificate(
                     SVF_KEY_DKG, _root, int(CHAIN_ID), SVF_COMMITTEE_EPOCH,
                     int(_epoch), _epoch * SVF_EPOCH_BLOCKS, _end,
                     str(_anchor))
+                self._r50_last_cert_gen_s = time.monotonic() - _r50_cg0
+                _r50_cache[_epoch] = dict(_cert)
+                if self._r50_last_cert_gen_s > 2.0:
+                    logger.info(f"[R50-STAGE-TIME] block {block_id}: SVF cert-gen for epoch {_epoch} took {self._r50_last_cert_gen_s:.1f}s")
                 self._pending_svf_certificates = [_cert]
                 logger.info(f"[SVF] block {block_id}: prepared certificate for epoch {_epoch}")
                 return
@@ -11904,6 +12312,10 @@ class PoSWConsensus:
         # live DB, so a second maze growing during the window (a
         # follower's miner, via gossip) would otherwise still change
         # the re-staged root. Stage 2 reuses Stage 1's rows.
+        # R50-STAGE-TIME: per-step staging timings (summary log
+        # before the return). Cheap: monotonic() reads only.
+        _r50_t0 = time.monotonic()
+        _r50_steps = {}
         winner_miner = None
         pending_txs = list(tx_list) if tx_list is not None else await self.mempool.get(limit=min(MAX_TX_PER_BLOCK, MAX_BLOCK_TXS))
         executed_txs = []
@@ -11987,7 +12399,10 @@ class PoSWConsensus:
         self.node.state_trie._dirty.clear()
         await self.node.state_trie.put("height", block_id)
         reward_credited = False
+        _r50_steps["txloop"] = time.monotonic() - _r50_t0
+        _r50_tx0 = time.monotonic()
         async with await self.node.db.transaction():
+            _r50_steps["inner_tx_acquire"] = time.monotonic() - _r50_tx0
             if winner_miner_id:
                 winner_miner = await self.miner_repo.get(winner_miner_id)
                 if winner_miner:
@@ -12001,11 +12416,15 @@ class PoSWConsensus:
                     reward_credited = True
             snapshot_dirty = dict(self.node.state_trie._dirty) if self.node.state_trie._dirty else {}
             _pending_snap = list(pending_snap) if pending_snap is not None else list(self._pending_maze_updates)
+            _r50_fr0 = time.monotonic()
             _final_rows = list(final_rows) if final_rows is not None else await self._final_maze_rows(_pending_snap)
+            _r50_steps["final_rows"] = time.monotonic() - _r50_fr0
             _final_state = _build_maze_state(_final_rows, maze_attestation)
             # the consensus root commits to the FULL state (all
             # schema consensus groups), not just height+winner balance.
+            _r50_sn0 = time.monotonic()
             _snap = await _state_snapshot_for_block(self.node.db, self.node, block_id)
+            _r50_steps["snapshot"] = time.monotonic() - _r50_sn0
             for _fr in (_final_rows or []):
                 _mid = str(_fr.get("maze_id") or "")
                 if not _mid:
@@ -12024,10 +12443,13 @@ class PoSWConsensus:
             _credit_w = winner_miner['wallet'] if winner_miner_id else ""
             if _credit_w and int(total_reward) > 0:
                 _snap[f"bal:{_credit_w}"] = int(_snap.get(f"bal:{_credit_w}", 0) or 0) + int(total_reward)
+            _r50_rt0 = time.monotonic()
             state_root = _state_root_from_snapshot(_snap)
+            _r50_steps["root"] = time.monotonic() - _r50_rt0
             _full_snap = _snap
             snapshot_dirty = {k: _canonical_value(v) for k, v in _full_snap.items()}
 
+        _r50_steps["inner_tx_body"] = time.monotonic() - _r50_tx0 - _r50_steps.get("inner_tx_acquire", 0.0)
         self.node.state_trie.mark_committed()
 
         computed_merkle_root = compute_merkle_root([tx['tx_hash'] for tx in executed_txs])
@@ -12038,7 +12460,9 @@ class PoSWConsensus:
                 _reward_wallet = _rwm.get("wallet", "")
         # producer's wall clock is used HERE only — the verifier never
         # epoch. Test key only; a real key never generates here.
+        _r50_svf0 = time.monotonic()
         self._svf_prepare_pending_certificate(block_id)
+        _r50_steps["svf_prepare"] = time.monotonic() - _r50_svf0
         unsigned_block = {
             "id": block_id,
             "ts": _stamped_ts,
@@ -12071,6 +12495,13 @@ class PoSWConsensus:
             "svf_epoch_certificates": list(self._pending_svf_certificates) if hasattr(self, '_pending_svf_certificates') else [],
             "lottery_draw": lottery_draw,
         }
+        _r50_total = time.monotonic() - _r50_t0
+        _r50_steps["svf_cert_gen"] = float(getattr(self, "_r50_last_cert_gen_s", 0.0) or 0.0)
+        _r50_msg = (f"[R50-STAGE-TIME] block {block_id} stage total={_r50_total:.1f}s " + " ".join(f"{_k}={_v:.1f}s" for _k, _v in sorted(_r50_steps.items())))
+        if _r50_total > 2.0:
+            logger.info(_r50_msg)
+        else:
+            logger.debug(_r50_msg)
         return {
             "unsigned_block": unsigned_block,
             "executed_txs": executed_txs,
@@ -12094,6 +12525,678 @@ class PoSWConsensus:
         }
 
 
+    async def _seal_signed_block(self, block_id, prev_hash, winner_miner_id, maze_attestation, _stamped_ts, computed_shrink_factor, _seal_wallet, _seal_pre_bal, _lottery_draw, unsigned_block, staged, signed_block, block_hash) -> bool:
+        """R48-FIX4-LATE-1: seal a block whose signature was collected
+        by produce_block (live path) or accepted late (late check at
+        the top of produce_block). Both paths run the exact same
+        tamper check, self-verify, Stage 2 re-stage and seal. No check
+        is weakened or skipped on the late path. Returns True when the
+        block seals, False when it must be skipped (state moved on,
+        verify failed, or a tampered signature)."""
+        unsigned_block = staged["unsigned_block"]
+        executed_txs = staged["executed_txs"]
+        total_fees = staged["total_fees"]
+        total_reward = staged["total_reward"]
+        state_root = staged["state_root"]
+        _pending_snap = staged["_pending_snap"]
+        _final_state = staged["_final_state"]
+        _att_proof = staged["_att_proof"]
+        reward_credited = staged["reward_credited"]
+        winner_miner = staged["winner_miner"]
+        snapshot_dirty = staged["snapshot_dirty"]
+        _full_snap = staged["_full_snap"]
+        computed_merkle_root = staged["computed_merkle_root"]
+        _reward_wallet = staged["_reward_wallet"]
+        base_reward = staged["base_reward"]
+        producer_base_reward = staged["producer_base_reward"]
+        had_contract_deploy = staged["had_contract_deploy"]
+        _blk_gas = staged["_blk_gas"]
+
+        async def _rollback_producer_credit():
+            # R48-FIX4-LATE-1: same rollback as produce_block's, defined
+            # here so it closes over this helper's staged values. Reverts
+            # the in-memory trie credit the staging applied. After a Stage 2
+            # re-stage the closure reads the refreshed values, so it stays
+            # correct in both phases.
+            # this MUST NOT subtract from balances - that would phantom-
+            if not reward_credited or winner_miner is None:
+                return
+            try:
+                _cur = int(await self.balance_repo.get(winner_miner['wallet']) or 0)
+                await self.node.state_trie.put(f"balance:{winner_miner['wallet']}", _cur)
+                await self.node.state_trie.commit()
+                logger.warning(f"[SIGN-FAIL-ROLLBACK] Reverted trie credit {total_reward} for {winner_miner['wallet'][:16]} after failed seal attempt of block {block_id}")
+            except Exception as _rb_e:
+                logger.warning(f"[SIGN-FAIL-ROLLBACK] trie revert failed for block {block_id}: {_rb_e}")
+        # R50 (fork-seal) SEAL-STALE-TIP-2: re-check the peer tip at
+        # seal time, not just at produce_block entry. A block drawn at
+        # the tip can sit through the draw + 60 s signing wait while a
+        # peer seals the same height (flood block 185), and a late
+        # signature reaches this function with no gate at all. On
+        # ahead: roll the credit back, kick a sync, defer 5 s -- a
+        # missed round, never a fork. Same sync-kick throttle as
+        # SEAL-STALE-TIP-1.
+        _seal_ahead = await self._stale_tip_ahead_height()
+        if _seal_ahead > block_id:
+            logger.warning(f"[SEAL-STALE-TIP-2] block {block_id}: peer height {_seal_ahead} already ahead — not sealing signed block, syncing instead")
+            _p2p2 = getattr(self.node, "p2p", None)
+            if _p2p2 is not None:
+                _now_ts2 = time.time()
+                _last2 = float(getattr(self.node, "_last_stale_sync_ts", 0.0) or 0.0)
+                _task2 = getattr(self.node, "_stale_sync_task", None)
+                if (_now_ts2 - _last2) >= 5.0 and (_task2 is None or getattr(_task2, "done", lambda: True)()):
+                    self.node._last_stale_sync_ts = _now_ts2
+                    self.node._stale_sync_task = asyncio.create_task(_p2p2.sync_with_peers())
+            self.node._next_block_time = max(time.time() + 5.0, self.node._next_block_time)
+            await _rollback_producer_credit()
+            return False
+        # TX-LOCK-RELEASE-1 Stage 2: re-stage inside a fresh transaction with
+        # exactly the Stage 1 txs, verify the re-staged state root matches the
+        # signed block, then run the post-signing checks and seal — all
+        # inside this transaction (the seal stays nested). R30: the
+        # tamper check and the self-verify ran lock-free just above,
+        # so this transaction holds the lock only for the fast
+        # re-stage + seal, never for a maze generation.
+        # R30: tamper check + self-verify run BEFORE the Stage-2
+        # transaction, lock-free. verify_block_proof is a pure
+        # function of the block bytes + the maze cache + immutable
+        # sealed history: its only live-row reads are
+        # get_by_maze_id(miner_id), which can never match a maze_id
+        # (miner ids are PC_..., maze ids are pubkeys), so they
+        # always return None; the growth check reduces to a
+        # block-bytes predicate and the provenance comparison never
+        # runs. The signed_blocks / miner_repo reads are stable (no
+        # concurrent seal under blockexecutionlock) and the proven
+        # walk is historical. A move landing during verify therefore
+        # cannot change the outcome. Running verify inside the tx
+        # held _sqlite_lock for 17-240 s on a cold cache (one maze
+        # generation is 16 s at size 15, 54-72 s at 19, ~120 s at
+        # 22), blocking every move's DB access past the 30 s move
+        # timeout. The re-stage state-root check below stays inside
+        # the tx and still guards the seal. No check is weakened
+        # or reordered past the seal — verify runs first, seal
+        # second, exactly as before, only the lock is free during
+        # verify. On failure here there is nothing to roll back
+        # (no tx open yet) — same skip as the in-tx path.
+        if signed_block and signed_block.get("hash") == block_hash and verify_signature_bytes(signed_block.get("producer_pub", ""), bytes.fromhex(block_hash), signed_block.get("signature", "")):
+            _compare_fields = ("id", "phash", "ts", "transactions", "state_root", "maze_updates", "maze_attestation", "reward_wallet", "reward", "winner", "miners", "slashes")
+            tampered = False
+            for _fk in _compare_fields:
+                if signed_block.get(_fk) != unsigned_block.get(_fk):
+                    logger.warning(f"[PoSW] Miner returned altered block — rejecting (field '{_fk}' differs)")
+                    tampered = True
+                    break
+            if tampered:
+                self.node._next_block_time = time.time() + BLOCK_TIME
+                await _rollback_producer_credit()
+                return False
+            block = signed_block
+            block["finalized"] = False
+            block_signed = True
+            logger.info(f"[PoSW] Received valid signed block from miner {winner_miner_id[:16]}")
+        else:
+            logger.warning(f"[PoSW] Signed block from {winner_miner_id[:16]} failed validation — skipping block {block_id}")
+            self.node._next_block_time = time.time() + BLOCK_TIME
+            await _rollback_producer_credit()
+            return False
+        # run the same consensus verify followers use
+        _r50_sv0 = time.monotonic()
+        try:
+            if not await self.node.verify_block_proof(block):
+                logger.warning(
+                    f"[SEAL-SELF-VERIFY-1] block {block_id} failed verify_block_proof — "
+                    f"not sealing (followers would reject)"
+                )
+                self.node._next_block_time = time.time() + BLOCK_TIME
+                await _rollback_producer_credit()
+                return False
+        except Exception as _sv_e:
+            logger.error(
+                f"[SEAL-SELF-VERIFY-1] block {block_id} verify raised "
+                f"{type(_sv_e).__name__}: {_sv_e} — not sealing"
+            )
+            self.node._next_block_time = time.time() + BLOCK_TIME
+            await _rollback_producer_credit()
+            return False
+
+        _r50_sv_dt = time.monotonic() - _r50_sv0
+        if _r50_sv_dt > 5.0:
+            logger.info(f"[R50-STAGE-TIME] block {block_id}: seal self-verify took {_r50_sv_dt:.1f}s")
+        else:
+            logger.debug(f"[R50-STAGE-TIME] block {block_id}: seal self-verify took {_r50_sv_dt:.1f}s")
+        try:
+            async with await self.node.db.transaction():
+                staged2 = await self._stage_block_candidate(
+                    block_id, prev_hash, winner_miner_id, maze_attestation,
+                    _att_proof, _stamped_ts,
+                    computed_shrink_factor, _seal_wallet, _seal_pre_bal,
+                    tx_list=executed_txs,
+                    slashes=list(unsigned_block.get("slashes") or []),
+                    pending_snap=staged["_pending_snap"],
+                    final_rows=staged["_final_rows"], lottery_draw=_lottery_draw)
+                if staged2["state_root"] != unsigned_block.get("state_root"):
+                    logger.warning(
+                        f"[TX-LOCK-RELEASE-1] block {block_id} re-staged state root "
+                        f"{str(staged2['state_root'])[:16]} != signed "
+                        f"{str(unsigned_block.get('state_root'))[:16]} — maze changed "
+                        f"during the signing window, skipping block"
+                    )
+                    await self.node.db.rollback()
+                    await _rollback_producer_credit()
+                    self.node._next_block_time = time.time() + BLOCK_TIME
+                    return False
+                # Refresh the staged values from the re-stage. The rollback
+                # closure above reads these, so it must see Stage 2 values.
+
+                unsigned_block = staged2["unsigned_block"]
+                executed_txs = staged2["executed_txs"]
+                total_fees = staged2["total_fees"]
+                total_reward = staged2["total_reward"]
+                state_root = staged2["state_root"]
+                _pending_snap = staged2["_pending_snap"]
+                _final_state = staged2["_final_state"]
+                _att_proof = staged2["_att_proof"]
+                reward_credited = staged2["reward_credited"]
+                winner_miner = staged2["winner_miner"]
+                snapshot_dirty = staged2["snapshot_dirty"]
+                _full_snap = staged2["_full_snap"]
+                computed_merkle_root = staged2["computed_merkle_root"]
+                _reward_wallet = staged2["_reward_wallet"]
+                base_reward = staged2["base_reward"]
+                producer_base_reward = staged2["producer_base_reward"]
+                had_contract_deploy = staged2["had_contract_deploy"]
+                _blk_gas = staged2["_blk_gas"]
+
+                # that must NOT be treated as equivocation (it previously
+                if self.db.db_type == "sqlite":
+                    prior = await self.db.fetchrow("SELECT block_hash FROM signed_blocks WHERE miner_id = ? AND block_id = ?", winner_miner_id, block_id)
+                else:
+                    prior = await self.db.fetchrow("SELECT block_hash FROM signed_blocks WHERE miner_id = $1 AND block_id = $2", winner_miner_id, block_id)
+                if prior and prior.get('block_hash') != block_hash:
+                    prior_block = await self.block_repo.get_by_id(block_id)
+                    if prior_block is None:
+                        if self.db.db_type == "sqlite":
+                            await self.db.execute_dml("DELETE FROM signed_blocks WHERE miner_id = ? AND block_id = ?", winner_miner_id, block_id)
+                        else:
+                            await self.db.execute_dml("DELETE FROM signed_blocks WHERE miner_id = $1 AND block_id = $2", winner_miner_id, block_id)
+                    elif (prior_block.get('phash') != unsigned_block['phash']
+                          or prior_block.get('tx_hashes') != unsigned_block['tx_hashes']):
+                        await self._slash_equivocation(winner_miner_id, block_id, prior.get('block_hash'), block_hash)
+                        await self.node.db.rollback()
+                        await _rollback_producer_credit()
+                        return False
+                if self.db.db_type == "sqlite":
+                    await self.db.execute_dml(
+                        "INSERT OR REPLACE INTO signed_blocks (miner_id, block_id, block_hash, signed_at) VALUES (?,?,?,?)",
+                        winner_miner_id, block_id, block_hash, time.time())
+                else:
+                    await self.db.execute_dml(
+                        "INSERT INTO signed_blocks (miner_id, block_id, block_hash, signed_at) VALUES ($1,$2,$3,$4) ON CONFLICT (miner_id, block_id) DO UPDATE SET block_hash=$3, signed_at=$4",
+                        winner_miner_id, block_id, block_hash, time.time())
+                # R30: the tamper check and the self-verify already ran
+                # lock-free before this transaction (block / block_signed
+                # set there). Nothing to re-check here.
+
+                try:
+                    _svf_block_id = int(block.get("id", 0))
+                    if svf_active_at(_svf_block_id):
+                        _ev_epoch = _svf_block_id // SVF_EPOCH_BLOCKS
+                        try:
+                            _ev = compute_block_evidence(block, _svf_block_id)
+                            self.node.svf_evidence_store.setdefault(_ev_epoch, []).append(_ev)
+                            _epoch_recs = self.node.svf_evidence_store.get(_ev_epoch, [])
+                            _root = _svf_epoch_root_if_complete(_epoch_recs, _ev_epoch)
+                            if _root is not None:
+                                self.node.svf_epoch_roots[_ev_epoch] = (_root, SVF_EPOCH_BLOCKS)
+                                logger.debug(f"[SVF] block {_svf_block_id}: epoch {_ev_epoch} complete, root recorded")
+                            logger.debug(f"[SVF] block {_svf_block_id}: evidence recorded for epoch {_ev_epoch}")
+                        except SVFReject as _ev_rej:
+                            self.node.svf_evidence_store.setdefault(_ev_epoch, []).append(None)
+                            logger.debug(f"[SVF] block {_svf_block_id}: no attestation evidence (genesis-like), epoch {_ev_epoch}")
+                        except Exception as _ev_e:
+                            # Consensus-relevant extraction error: fail closed.
+                            raise AuxStateError(f"SVF evidence extraction failed for block {_svf_block_id}: {_ev_e}") from _ev_e
+
+                        _block_certs = block.get("svf_epoch_certificates") or []
+                        if _block_certs:
+                            _cert = _block_certs[0]
+                            _cert_epoch = int(_cert.get("evidence_epoch", -1))
+                            if _cert_epoch >= 0:
+                                self.node.svf_certificates[_cert_epoch] = {
+                                    "evidence_epoch": _cert_epoch,
+                                    "anchor_block_hash": _cert.get("anchor_block_hash", ""),
+                                    "evidence_root": _cert.get("evidence_root", ""),
+                                    "group_pubkey": _cert.get("group_pubkey", ""),
+                                    "threshold_signature": _cert.get("threshold_signature") or _cert.get("signature", ""),
+                                    "inclusion_block": _svf_block_id,
+                                    "usable_from": _svf_block_id + 1,
+                                }
+                                logger.debug(f"[SVF] block {_svf_block_id}: certificate for epoch {_cert_epoch} usable from block {_svf_block_id + 1}")
+                    async with await self.node.db.transaction():
+                        await self.block_repo.create(block)
+                        if reward_credited and winner_miner is not None:
+                            await self.balance_repo.add(winner_miner['wallet'], total_reward)
+                        if svf_active_at(_svf_block_id):
+                            _ev_epoch = _svf_block_id // SVF_EPOCH_BLOCKS
+                            _epoch_recs = self.node.svf_evidence_store.get(_ev_epoch, [])
+                            for _ev in _epoch_recs:
+                                if _ev is None:
+                                    continue
+                                try:
+                                    _ev_rec = {
+                                        "epoch_id": _ev_epoch,
+                                        "height": _ev.block_id,
+                                        "block_hash": _ev.block_hash,
+                                        "winner_pubkey": _ev.winner_pubkey,
+                                        "attested_size": _ev.attested_size,
+                                        "attestation_weight": str(_ev.attestation_weight),
+                                        "growth_present": 1 if _ev.growth_present else 0,
+                                        "record_hash": _ev.record_hash.hex(),
+                                    }
+                                    if self.node.db.db_type == "sqlite":
+                                        await self.node.db.execute_dml(
+                                            "INSERT OR REPLACE INTO svf_evidence (epoch_id, height, block_hash, winner_pubkey, attested_size, attestation_weight, growth_present, record_hash) VALUES (?,?,?,?,?,?,?,?)",
+                                            _ev_rec["epoch_id"], _ev_rec["height"], _ev_rec["block_hash"], _ev_rec["winner_pubkey"],
+                                            _ev_rec["attested_size"], _ev_rec["attestation_weight"], _ev_rec["growth_present"],
+                                            _ev_rec["record_hash"])
+                                    else:
+                                        await self.node.db.execute_dml(
+                                            "INSERT INTO svf_evidence (epoch_id, height, block_hash, winner_pubkey, attested_size, attestation_weight, growth_present, record_hash) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (epoch_id, height) DO UPDATE SET block_hash=$3, winner_pubkey=$4, attested_size=$5, attestation_weight=$6, growth_present=$7, record_hash=$8",
+                                            _ev_rec["epoch_id"], _ev_rec["height"], _ev_rec["block_hash"], _ev_rec["winner_pubkey"],
+                                            _ev_rec["attested_size"], _ev_rec["attestation_weight"], _ev_rec["growth_present"],
+                                            _ev_rec["record_hash"])
+                                except Exception:
+                                    pass
+                            _root = _svf_epoch_root_if_complete(_epoch_recs, _ev_epoch)
+                            if _root is not None:
+                                _root_hex = _root.hex()
+                                if self.node.db.db_type == "sqlite":
+                                    await self.node.db.execute_dml(
+                                        "INSERT OR REPLACE INTO svf_epoch_roots (epoch_id, root_hash, record_count, complete) VALUES (?,?,?,?)",
+                                        _ev_epoch, _root_hex, SVF_EPOCH_BLOCKS, 1)
+                                else:
+                                    await self.node.db.execute_dml(
+                                        "INSERT INTO svf_epoch_roots (epoch_id, root_hash, record_count, complete) VALUES ($1,$2,$3,$4) ON CONFLICT (epoch_id) DO UPDATE SET root_hash=$2, record_count=$3, complete=$4",
+                                        _ev_epoch, _root_hex, SVF_EPOCH_BLOCKS, 1)
+                            _block_certs = block.get("svf_epoch_certificates") or []
+                            if _block_certs:
+                                _cert = _block_certs[0]
+                                _cert_epoch = int(_cert.get("evidence_epoch", -1))
+                                if _cert_epoch >= 0:
+                                    _cert_sig = _cert.get("threshold_signature") or _cert.get("signature", "")
+                                    if self.node.db.db_type == "sqlite":
+                                        await self.node.db.execute_dml(
+                                            "INSERT OR REPLACE INTO svf_certificates (evidence_epoch, chain_id, committee_epoch, window_start_height, window_end_height, anchor_block_hash, evidence_root, group_public_key_id, threshold_signature, inclusion_block, usable_from) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                                            _cert_epoch, int(CHAIN_ID), 0, _cert_epoch * SVF_EPOCH_BLOCKS, _cert_epoch * SVF_EPOCH_BLOCKS + SVF_EPOCH_BLOCKS - 1,
+                                            _cert.get("anchor_block_hash", ""), _cert.get("evidence_root", ""),
+                                            _cert.get("group_pubkey", ""), _cert_sig, _svf_block_id, _svf_block_id + 1)
+                                    else:
+                                        await self.node.db.execute_dml(
+                                            "INSERT INTO svf_certificates (evidence_epoch, chain_id, committee_epoch, window_start_height, window_end_height, anchor_block_hash, evidence_root, group_public_key_id, threshold_signature, inclusion_block, usable_from) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (evidence_epoch) DO UPDATE SET chain_id=$2, committee_epoch=$3, window_start_height=$4, window_end_height=$5, anchor_block_hash=$6, evidence_root=$7, group_public_key_id=$8, threshold_signature=$9, inclusion_block=$10, usable_from=$11",
+                                            _cert_epoch, int(CHAIN_ID), 0, _cert_epoch * SVF_EPOCH_BLOCKS, _cert_epoch * SVF_EPOCH_BLOCKS + SVF_EPOCH_BLOCKS - 1,
+                                            _cert.get("anchor_block_hash", ""), _cert.get("evidence_root", ""),
+                                            _cert.get("group_pubkey", ""), _cert_sig, _svf_block_id, _svf_block_id + 1)
+                except Exception as _seal_e:
+                    logger.error(f"[SEAL-CREDIT-ATOMIC-1] block {block_id} seal failed: {type(_seal_e).__name__}: {_seal_e} — rolling back producer credit (sibling race?)")
+                    await self.node.db.rollback()
+                    await _rollback_producer_credit()
+                    self.node._next_block_time = time.time() + BLOCK_TIME
+                    return False
+        except Exception as _stage2_e:
+            # An unhandled re-stage / post-signing failure. The Stage 2
+            # transaction already rolled back via __aexit__; revert the trie
+            # credit and defer. (The explicit return-False paths inside
+            # already handled their own rollback.)
+            logger.error(f"[TX-LOCK-RELEASE-1] block {block_id} Stage 2 failed: {type(_stage2_e).__name__}: {_stage2_e} — skipping block")
+            await _rollback_producer_credit()
+            self.node._next_block_time = time.time() + BLOCK_TIME
+            return False
+
+        try:
+            await self.maze_attestation_repo.upsert({
+                "maze_id": maze_attestation["maze_id"],
+                "last_size": int(maze_attestation["size"]),
+                "last_block": int(block_id),
+                "last_block_hash": str(block["hash"]),
+                "pubkey": str(maze_attestation.get("pubkey", "")),
+            })
+        except Exception as _e:
+            logger.warning(f"[IDEA5-ATTEST] producer upsert failed for block {block_id}: {_e}")
+        # followers never replayed it and diverged.
+        for _tx in executed_txs:
+            await self.mempool.remove(_tx.get('tx_hash'))
+            try:
+                _w = _tx.get('from_wallet', '')
+                if _w:
+                    self.mempool.note_confirmed_nonce(_w, int(_tx.get('nonce', 0)) + 1)
+                    # Run15 durable nonce store: persist the confirmed
+                    # nonce so a restarted node reports the true next
+                    # nonce (the pruned transactions table cannot).
+                    try:
+                        await self.node._account_nonce_note(_w, int(_tx.get('nonce', 0)) + 1)
+                    except Exception as _ne:
+                        logger.warning(f"[PoSW] account_nonces store skipped tx {str(_tx.get('tx_hash') or '?')[:16]}: {_ne}")
+            except (TypeError, ValueError) as _le:
+                # seal-path nonce wire must not be silent.
+                logger.warning(f"[PoSW] confirmed-nonce wire skipped tx {str(_tx.get('tx_hash') or '?')[:16]}: {str(_le or '?')[:16]}")
+                pass
+        root_query = "INSERT OR REPLACE INTO block_state_roots (block_id,state_root,receipt_root) VALUES (?,?,?)" if self.db.db_type == "sqlite" else "INSERT INTO block_state_roots (block_id,state_root,receipt_root) VALUES ($1,$2,$3) ON CONFLICT (block_id) DO UPDATE SET state_root=$2,receipt_root=$3"
+        await self.db.execute_dml(root_query, block_id, state_root, "0x" + "00" * 32)
+        await self.node.finality_gadget.on_block(block)
+        self.node.blocks.append(block)
+        self.node.height = block_id + 1
+        self.node.last_hash = block["hash"]
+        self.node._next_block_time = time.time() + BLOCK_TIME
+        self._height_last_advanced = time.time()
+        if winner_miner_id:
+            self.node.total_minted += producer_base_reward
+            await self.node.network_state_repo.set("total_minted", str(self.node.total_minted))
+            await self.node.db.execute_dml("UPDATE miners SET blocks = blocks + 1, rewards = rewards + ? WHERE miner_id = ?", total_reward, winner_miner_id)
+            # without this the counter is never cleared, so after MAX_MISSES
+            await self.node.db.execute_dml("UPDATE miners SET consecutive_misses = 0 WHERE miner_id = ?", winner_miner_id)
+        height_msg = {"type": "block_height_update", "height": self.node.height, "block_id": block_id}
+        for mid, mws in list(self.node.miner_websockets.items()):
+            try:
+                await mws.send_json(height_msg)
+                _height_bcast_ok("PoSW", mid)
+            except Exception as _le:
+                # seal-path height broadcast must not be silent.
+                _height_bcast_failed("PoSW", mid, _le)
+        # seal, its update never sealed, producer and follower tables
+        del self._pending_maze_updates[:len(_pending_snap)]
+        # Section 3 (Fix 2): retain this seal's own catch records in
+        # maze_proofs, so a later attestation of the same maze at that
+        # size can be proven from the producer's own store. The follower
+        # path (_append_block) already stores them for blocks it appends;
+        # the producer's seal path did not, so a node that sealed a block
+        # never had its own catch record to attach as attestation_proof.
+        try:
+            _mpr = getattr(self.node, 'maze_proof_repo', None)
+            if _mpr is not None:
+                for _u in list(_pending_snap or []):
+                    if isinstance(_u, dict):
+                        _umid = _u.get("maze_id") or _u.get("miner_id")
+                        if _umid:
+                            await _mpr.upsert(_umid, _u, block_id)
+                for _pu in (block.get("attestation_proof") or []):
+                    if isinstance(_pu, dict):
+                        _pmid = _pu.get("maze_id") or _pu.get("miner_id")
+                        if _pmid:
+                            await _mpr.upsert(_pmid, _pu, block_id)
+        except Exception as _mp_e:
+            logger.warning(f"[PoSW] seal maze_proof store failed block {block_id}: {_mp_e}")
+        for _ev in list(self._pending_slashes):
+            if await self.node._apply_slash_event(_ev, block_id):
+                await self._kick_banned_socket(_ev.get("miner_id"), f"sealed {_ev.get('reason', 'slash')}")
+        self._pending_slashes.clear()
+        # MINER-MEDIUM-2: signing_refusal slashes queued during this
+        # round only become due at the NEXT seal, so a late signature
+        # arriving before then can still forgive them.
+        self._pending_slashes.extend(self._deferred_slashes)
+        self._deferred_slashes = []
+        try:
+            await self.node.db.execute_dml("DELETE FROM pending_maze_updates WHERE block_id <= ?", block_id)
+        except Exception as _le:
+            # seal-path ledger-maintenance handler must not be silent.
+            logger.warning(f"[PoSW] pending_maze_updates prune failed block {block_id}: {str(_le or '?')[:16]}")
+
+        if winner_miner_id:
+            logger.info(f"[PoSW] Block {block_id} won by {winner_miner_id[:16]}, reward={total_reward // SUBS} MCX")
+        else:
+            logger.info(f"[PoSW] Block {block_id} burned (no winner)")
+
+        await self.node.distribute_token_mining_rewards(block_id)
+        if block_id % self.epoch_length == 0:
+            await self._create_finality_checkpoint(block_id, self.node.last_hash)
+
+        # R21: cache the SEAL-TIME snapshot and persist it on
+        # EVERY seal — not only every SNAPSHOT_INTERVAL
+        # blocks. A node must be able to serve the tip's
+        # snapshot, and the tip is almost never a multiple
+        # of the interval. The cached / persisted snapshot
+        # is _full_snap in its RAW form (dict values as
+        # dicts, ints as ints) — the exact dict whose root
+        # is sealed into this block. The RAW form is what
+        # the receiving side's _load_state_snapshot expects
+        # (it calls .get() on the maze/attestation values);
+        # the canonicalised snapshot_dirty (all strings)
+        # would break it. _state_root_from_snapshot
+        # canonicalises internally, so the root matches.
+        if block_id > 0:
+            try:
+                self.node._sealed_snapshot = {"height": block_id, "tip_hash": str(block["hash"]), "state_root": str(state_root), "snapshot": copy.deepcopy(_full_snap)}
+            except Exception:
+                self.node._sealed_snapshot = None
+            try:
+                snapshot_data = json.dumps(_full_snap, sort_keys=True) if _full_snap else "{}"
+                if self.db.db_type == "sqlite":
+                    await self.db.execute_dml("INSERT OR REPLACE INTO state_snapshots (block_id,state_root,receipt_root,snapshot_data,created_at) VALUES (?,?,?,?,?)", block_id, state_root, "0x" + "00" * 32, snapshot_data, int(time.time()))
+                else:
+                    await self.db.execute_dml("INSERT INTO state_snapshots (block_id,state_root,receipt_root,snapshot_data,created_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (block_id) DO UPDATE SET state_root=$2,snapshot_data=$4", block_id, state_root, "0x" + "00" * 32, snapshot_data, int(time.time()))
+                # R21: keep only the tip's snapshot — older
+                # ones are never served (a fresh node wants
+                # the tip) and never read (the restore takes
+                # the latest). This bounds the table to one row.
+                if self.db.db_type == "sqlite":
+                    await self.db.execute_dml("DELETE FROM state_snapshots WHERE block_id < ?", block_id)
+                else:
+                    await self.db.execute_dml("DELETE FROM state_snapshots WHERE block_id < $1", block_id)
+                logger.info(f"[PoSW] State snapshot saved at block {block_id}")
+            except Exception as e:
+                logger.warning(f"[PoSW] Failed to save snapshot at block {block_id}: {e}")
+
+        await self.node.p2p.broadcast_block(block)
+        # (attempt5 S10: node1's h14 never reached node2 for 41s and
+        for _d in (3.0, 9.0):
+            self.node.p2p._track_task(asyncio.create_task(
+                self.node.p2p.rebroadcast_block_later(block, _d)))
+        self.node.health_checker.record_block(block_id)
+        return True
+
+    async def _stale_tip_ahead_height(self) -> int:
+        # R50 (fork-seal): highest peer height known, live or
+        # remembered. Live peers first (under the P2P lock, as the
+        # old gate did); then the high-water mark from
+        # _bound_peer_height, honoured only while < 300 s old.
+        # Past 300 s a node whose peer never returns must be allowed
+        # to seal its own fork again (partition liveness) rather than
+        # stall forever; the mark is also moot once the local height
+        # has caught up with it, which the caller's `> block_id`
+        # comparison handles.
+        _p2p = getattr(self.node, "p2p", None)
+        _ahead = 0
+        if _p2p is not None:
+            try:
+                async with _p2p._lock:
+                    _ahead = max([int(getattr(_p, "height", 0) or 0)
+                                  for _p in _p2p.peers.values()] or [0])
+            except Exception:
+                _ahead = 0
+        try:
+            _hw = int(getattr(self.node, "_peer_high_water", 0) or 0)
+            _hw_ts = float(getattr(self.node, "_peer_high_water_ts", 0.0) or 0.0)
+            if _hw > _ahead and (time.time() - _hw_ts) < 300.0:
+                _ahead = _hw
+        except Exception:
+            pass
+        return _ahead
+
+
+    # ---- R50-LOTTERY-1: foreign-catch validation (consensus side) ----
+    async def _r50_validate_row_snapshot(self, row: dict, miner_id: str, maze_id: str) -> bool:
+        """Validate a gossiped maze row snapshot: the maze
+        regenerates from (seed, size, density, turbulence) to the
+        claimed root, pos/goal are in bounds, and the ids match.
+        Mirrors the sealed-block path's regen check (Check A)."""
+        try:
+            if not isinstance(row, dict):
+                return False
+            if str(row.get("maze_id") or "") != str(maze_id):
+                return False
+            if str(row.get("minerid") or "") != str(miner_id):
+                return False
+            _sz = _valid_maze_size(row.get("size"))
+            if _sz is None or _sz <= 0:
+                return False
+            _seed = str(row.get("seed") or "")
+            if not _seed:
+                return False
+            _maze = await self._ensure_maze_cached(
+                _seed, _sz, int(row.get("walldensityppm", 0) or 0),
+                int(row.get("turbulenceppm", 0) or 0))
+            _root = self._calculate_maze_root(_maze)
+            if str(row.get("mazeroot", "") or "") and str(row.get("mazeroot")) != _root:
+                return False
+            _pos = (int(row.get("posx", 0) or 0), int(row.get("posy", 0) or 0), int(row.get("posz", 0) or 0))
+            _goal = (int(row.get("goalx", 0) or 0), int(row.get("goaly", 0) or 0), int(row.get("goalz", 0) or 0))
+            if not (0 <= _pos[0] < _sz and 0 <= _pos[1] < _sz and 0 <= _pos[2] < _sz):
+                return False
+            if not (0 <= _goal[0] < _sz and 0 <= _goal[1] < _sz and 0 <= _goal[2] < _sz):
+                return False
+            return True
+        except Exception:
+            return False
+
+    async def _r50_validate_catch_record(self, rec: dict, miner_id: str) -> bool:
+        """Validate a catch record with the same Check-A discipline
+        as the sealed-block path (verify_block_proof): the new maze
+        regenerates to its claimed root, the parent maze regenerates
+        to its claimed root, the size jump is exactly +1, the
+        direction is valid, parent_pos + direction == parent_goal,
+        and the local-row tie (parent_pos_attested / parent_movenonce)
+        holds when a local row exists. Does NOT check the
+        growth-seed formula -- neither does Check A (a pre-existing
+        property of the protocol, not something this fix changes)."""
+        try:
+            if not isinstance(rec, dict):
+                return False
+            _mid = str(rec.get("maze_id") or rec.get("miner_id") or "")
+            if not _mid:
+                return False
+            _new_size = _valid_maze_size(rec.get("new_size"))
+            if _new_size is None or _new_size <= MIN_MAZE_SIZE:
+                return False
+            if rec.get("caught_at_nonce") is None:
+                return False
+            _seed = str(rec.get("seed", "") or "")
+            if _seed:
+                _maze = await self._ensure_maze_cached(
+                    _seed, _new_size, int(rec.get("new_density", 0) or 0),
+                    int(rec.get("turbulenceppm", 0) or 0))
+                _root = self._calculate_maze_root(_maze)
+                if str(rec.get("mazeroot", "") or "") and str(rec.get("mazeroot")) != _root:
+                    return False
+            _pseed = str(rec.get("parent_seed", "") or "")
+            _psize = _valid_maze_size(rec.get("parent_size"))
+            _pdir = str(rec.get("caught_by_direction", "") or "")
+            _ppos = rec.get("parent_pos") or []
+            _pgoal = rec.get("parent_goal") or []
+            if not _pseed or _psize is None or not _pdir or len(_ppos) != 3 or len(_pgoal) != 3:
+                return False
+            if _pdir not in self.DIRS:
+                return False
+            if _new_size != _psize + 1:
+                return False
+            _pmaze = await self._ensure_maze_cached(
+                _pseed, _psize, int(rec.get("parent_density", 0) or 0),
+                int(rec.get("parent_turbulence", 0) or 0))
+            _proot = self._calculate_maze_root(_pmaze)
+            if str(rec.get("parent_mazeroot", "") or "") and str(rec.get("parent_mazeroot")) != _proot:
+                return False
+            _px, _py, _pz = (int(v) for v in _ppos)
+            if not (0 <= _px < _psize and 0 <= _py < _psize and 0 <= _pz < _psize):
+                return False
+            _dx, _dy, _dz = self.DIRS[_pdir]
+            _gx, _gy, _gz = (int(v) for v in _pgoal)
+            if (_px + _dx, _py + _dy, _pz + _dz) != (_gx, _gy, _gz):
+                return False
+            _db_row = await self.maze_repo.get_by_maze_id(_mid)
+            if _db_row:
+                _db_pos = [int(_db_row["posx"]), int(_db_row["posy"]), int(_db_row["posz"])]
+                # R51-F3: the row tie has two valid states. Pre-catch
+                # (unchanged): the row is exactly at the parent state.
+                # Post-catch (new): the row already holds the caught
+                # state -- size / seed / root match the record's new
+                # maze and its movenonce is at or past the catch
+                # nonce. That is the state the R51 gossip merge (F2)
+                # leaves after applying the catching move, so without
+                # this branch a record could never land on a node
+                # whose row the merge just advanced (off by exactly
+                # one nonce). The cryptographic checks above (both
+                # mazes regenerate, +1 jump, goal step) are unchanged.
+                _pre_ok = True
+                if rec.get("parent_pos_attested") is not None and list(rec.get("parent_pos_attested")) != _db_pos:
+                    _pre_ok = False
+                if rec.get("parent_movenonce") is not None and int(rec.get("parent_movenonce")) != int(_db_row["movenonce"]):
+                    _pre_ok = False
+                _post_ok = (
+                    str(rec.get("seed", "") or "") != ""
+                    and str(rec.get("mazeroot", "") or "") != ""
+                    and _valid_maze_size(_db_row.get("size")) == _new_size
+                    and str(_db_row.get("seed", "") or "") == str(rec.get("seed", "") or "")
+                    and str(_db_row.get("mazeroot", "") or "") == str(rec.get("mazeroot", "") or "")
+                    and rec.get("caught_at_nonce") is not None
+                    and int(_db_row.get("movenonce", 0) or 0) >= int(rec.get("caught_at_nonce"))
+                )
+                if not _pre_ok and not _post_ok:
+                    return False
+            return True
+        except Exception:
+            return False
+
+    async def _r50_apply_catch_record(self, rec: dict, miner_id: str) -> bool:
+        """Validate a catch record and apply it: update the maze row
+        to the caught state, append it to the pending list (deduped)
+        so it can be sealed as attestation_proof, and persist it to
+        the pending_maze_updates table. Returns True when applied
+        (or already present)."""
+        try:
+            if not await self._r50_validate_catch_record(rec, miner_id):
+                return False
+            _mid = str(rec.get("maze_id") or rec.get("miner_id") or "")
+            _new_size = _valid_maze_size(rec.get("new_size"))
+            for _pu in list(self._pending_maze_updates or []):
+                if not isinstance(_pu, dict):
+                    continue
+                if str(_pu.get("maze_id") or _pu.get("miner_id") or "") != _mid:
+                    continue
+                if _valid_maze_size(_pu.get("new_size")) == _new_size and _pu.get("caught_at_nonce") == rec.get("caught_at_nonce"):
+                    return True
+            _row = await self.maze_repo.get_by_maze_id(_mid)
+            if _row is None:
+                return False
+            _upd = dict(_row)
+            _upd["size"] = _new_size
+            _upd["seed"] = str(rec.get("seed", "") or _row.get("seed", ""))
+            _upd["walldensityppm"] = int(rec.get("new_density", _row.get("walldensityppm", 0)) or 0)
+            _upd["turbulenceppm"] = int(rec.get("turbulenceppm", _row.get("turbulenceppm", 0)) or 0)
+            _upd["mazeroot"] = str(rec.get("mazeroot", "") or _row.get("mazeroot", ""))
+            _upd["knowledge"] = 0
+            _goal = rec.get("goal") or []
+            _spawn = rec.get("spawn") or []
+            if len(_goal) == 3:
+                _upd["goalx"], _upd["goaly"], _upd["goalz"] = (int(v) for v in _goal)
+            if len(_spawn) == 3:
+                _upd["posx"], _upd["posy"], _upd["posz"] = (int(v) for v in _spawn)
+            _upd["growthcount"] = int(rec.get("new_growthcount", _row.get("growthcount", 0)) or 0)
+            _upd["movenonce"] = int(rec.get("caught_at_nonce", _row.get("movenonce", 0)) or 0)
+            _rh = int(rec.get("height", 0) or 0)
+            if _rh:
+                _upd["lastgoalheight"] = max(int(_row.get("lastgoalheight", 0) or 0), _rh)
+                _upd["lastactiveheight"] = max(int(_row.get("lastactiveheight", 0) or 0), _rh)
+            await self.maze_repo.upsert(_upd)
+            _rec = dict(rec)
+            self._pending_maze_updates.append(_rec)
+            try:
+                await self.node.db.execute_dml(
+                    "INSERT OR REPLACE INTO pending_maze_updates (block_id,minerid,update_json) VALUES (?,?,?)",
+                    self.node.height + 1, miner_id, json.dumps(_rec, default=str))
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
     async def produce_block(self) -> bool:
         now = time.time()
         if now < self.node._next_block_time:
@@ -12116,12 +13219,7 @@ class PoSWConsensus:
         # heights never exceed ours in a real partition (liveness takeover is
         _p2p = getattr(self.node, "p2p", None)
         if _p2p is not None:
-            try:
-                async with _p2p._lock:
-                    _ahead_h = max([int(getattr(_p, "height", 0) or 0)
-                                    for _p in _p2p.peers.values()] or [0])
-            except Exception:
-                _ahead_h = 0
+            _ahead_h = await self._stale_tip_ahead_height()
             if _ahead_h > block_id:
                 logger.warning(f"[SEAL-STALE-TIP-1] block {block_id}: peer height {_ahead_h} already ahead — syncing instead of sealing")
                 _now_ts = time.time()
@@ -12156,6 +13254,52 @@ class PoSWConsensus:
             return False
 
         async with self.node.blockexecutionlock:
+            # R48-FIX4-LATE-1: a valid signature that arrived after the
+            # 60 s signing wait is held on the node (see the
+            # block_signed handler and _late_sign_hold). If this block
+            # is still open, seal it now instead of redrawing; a late
+            # signature is not a refusal, so no slash fires here. If
+            # the seal fails (state moved on / verify fails) the held
+            # data is dropped and production falls through to a fresh
+            # draw for this block.
+            for _r48_k in [k for k in self.node._late_sign_hold if k != block_id]:
+                self.node._late_sign_hold.pop(_r48_k, None)
+            for _r48_k in [k for k in self.node._late_signed_blocks if k != block_id]:
+                self.node._late_signed_blocks.pop(_r48_k, None)
+            _r48_late = self.node._late_signed_blocks.get(block_id)
+            _r48_hold = self.node._late_sign_hold.get(block_id)
+            if _r48_late is not None and _r48_hold is not None:
+                self.node._late_signed_blocks.pop(block_id, None)
+                self.node._late_sign_hold.pop(block_id, None)
+                _r48_stripped = {k: v for k, v in _r48_late.items() if k not in CONSENSUS_EXCLUDED_FIELDS}
+                _r48_bh = hashlib.sha256(canonical_json_bytes(_r48_stripped)).hexdigest()
+                if await self._seal_signed_block(
+                        block_id, prev_hash, _r48_hold["winner_miner_id"],
+                        _r48_hold["maze_attestation"], _r48_hold["_stamped_ts"],
+                        _r48_hold["computed_shrink_factor"], _r48_hold["_seal_wallet"],
+                        _r48_hold["_seal_pre_bal"], _r48_hold["lottery_draw"],
+                        _r48_hold["unsigned_block"], _r48_hold["staged"],
+                        _r48_late, _r48_bh):
+                    return True
+                logger.warning(f"[R48-FIX4-LATE] late-signed block {block_id} from {_r48_hold['winner_miner_id'][:16]} did not seal — falling through to a fresh draw")
+            elif _r48_hold is not None:
+                # R48-FIX4-REFUSAL-1: the previous attempt for this
+                # block was delivered and the miner never signed
+                # within 60 s (plus the grace until this redraw).
+                # The refusal is final now — slash, then redraw.
+                # (A late signature buffered above would have sealed
+                # instead; none arrived in time.)
+                _r48_hold_miner = _r48_hold.get("winner_miner_id")
+                self.node._late_sign_hold.pop(block_id, None)
+                # R49-FIX4B-3: unless the delivery channel died during
+                # the wait (flag set at the timeout) -- then the miner
+                # may have signed into a dead socket, so this is a
+                # delivery failure, not a refusal: no slash, redraw.
+                if _r48_hold.get("r49_delivery_failed"):
+                    logger.warning(f"[R49-FIX4B] Miner {(_r48_hold_miner or '')[:16]} never signed block {block_id} -- delivery channel died during the signing wait ({_r48_hold.get('r49_delivery_reason', 'socket died')}); treating as delivery failure, no refusal slash")
+                elif _r48_hold_miner:
+                    logger.warning(f"[R48-FIX4-REFUSAL] Miner {_r48_hold_miner[:16]} never signed block {block_id} after delivery — slashing for signing refusal")
+                    await self._slash_signing_refusal(_r48_hold_miner)
             # stranded receipts/balance/contract side effects whenever the
             candidate_rows = []
             _seen = set()
@@ -12187,6 +13331,23 @@ class PoSWConsensus:
                     if int(_row.get("size", 0)) > MIN_MAZE_SIZE:
                         candidate_rows.append(_row)
                         _seen.add(str(_row.get("maze_id", "")))
+            # R50-LOTTERY-1: foreign miners hosted on peer nodes
+            # contribute their mazes when their host is currently
+            # connected. Their rows are maintained by MSG_MAZE_REG
+            # + signed-move replay (same validation discipline as
+            # the sealed-block path); a maze whose host is gone is
+            # not eligible, so a stale foreign row can never win.
+            # Weights, draw math, the size > 5 floor and the
+            # missed-round rule are unchanged.
+            for _fmid in list(self.node._r50_foreign_miners):
+                if self.node._r50_foreign_host_peer(_fmid) is None:
+                    continue
+                for _frow in (await self.maze_repo.get_by_miner_id(_fmid) or []):
+                    if str(_frow.get("maze_id", "")) in _seen:
+                        continue
+                    if int(_frow.get("size", 0)) > MIN_MAZE_SIZE:
+                        candidate_rows.append(_frow)
+                        _seen.add(str(_frow.get("maze_id", "")))
             # was processed (host-local), and foreign miners never get a
             candidate_rows = [r for r in candidate_rows if str(r.get("maze_id", ""))]
             if candidate_rows:
@@ -12265,18 +13426,72 @@ class PoSWConsensus:
                     winner_miner_id = _wrow.get("minerid")
             logger.info(f"[PoSW] Winner: {winner}, rank={rank} (IDEA5-LIVENESS-1), miner={winner_miner_id[:16] if winner_miner_id else None}")
 
-            if not winner_miner_id or winner_miner_id not in self.node.miner_websockets:
-                _hosted = []
+            # R50-LOTTERY-1: a foreign winner with a live host
+            # peer skips the unhosted handling below -- the block
+            # is sealed here and the signing request is relayed to
+            # the host (delivery branch). If the host peer is gone,
+            # the existing unhosted logic decides (defer / takeover
+            # / skip). A winner connected here is never foreign.
+            _r50_host_peer = self.node._r50_foreign_host_peer(winner_miner_id) if winner_miner_id else None
+            _r50_foreign_winner = bool(
+                _r50_host_peer is not None and winner_miner_id
+                and winner_miner_id not in self.node.miner_websockets)
+            if (not winner_miner_id or winner_miner_id not in self.node.miner_websockets) and not _r50_foreign_winner:
+                # R48-FIX5-1: resolve every candidate's miner once, then
+                # read the recent-winner window (last 20 blocks) a single
+                # time. _r48_recent maps miner_id -> height of its most
+                # recent win in that window; a candidate whose miner is
+                # absent from it never won recently.
+                _r48_cands = []
                 for _t, _row in passing:
                     _mid_h = _row.get("minerid")
                     if _mid_h is None:
                         _hr = await self.maze_repo.get_by_maze_id(str(_row.get("maze_id", "")))
                         _mid_h = _hr.get("minerid") if _hr else None
-                    if _mid_h and _mid_h in self.node.miner_websockets:
-                        _hosted.append((_t, _row, _mid_h))
-                if _hosted and raw_rank >= 1:
-                    _hosted.sort(key=lambda p: p[0])
-                    _t, _row, _mid_h = _hosted[0]
+                    _r48_cands.append((_t, _row, _mid_h))
+                _hosted = [(_t, _row, _mid_h) for (_t, _row, _mid_h) in _r48_cands
+                           if _mid_h and _mid_h in self.node.miner_websockets]
+                _r48_recent = {}
+                try:
+                    _r48_rows = await self.db.fetch(
+                        "SELECT id, proof FROM blocks WHERE id >= ? ORDER BY id DESC LIMIT 20",
+                        max(0, int(block_id) - 20))
+                    for _r in (_r48_rows or []):
+                        if isinstance(_r, dict):
+                            _pj = _r.get("proof")
+                            _rid = _r.get("id")
+                        else:
+                            _rid = _r[0]
+                            _pj = _r[1]
+                        try:
+                            _pw = (json.loads(_pj) or {}).get("winner")
+                        except Exception:
+                            _pw = None
+                        if _pw and str(_pw) not in _r48_recent:
+                            try:
+                                _r48_recent[str(_pw)] = int(_rid)
+                            except (TypeError, ValueError):
+                                _r48_recent[str(_pw)] = 0
+                except Exception:
+                    _r48_recent = {}
+                _r48_all_recent = bool(_r48_cands) and all(
+                    (_mid_h and str(_mid_h) in _r48_recent)
+                    for (_t, _row, _mid_h) in _r48_cands)
+                if _hosted and (raw_rank >= 1 or _r48_all_recent):
+                    # R48-FIX5-2: when every candidate won recently,
+                    # waiting for a non-recent winner is futile, so
+                    # take over at once with the LEAST-RECENT hosted
+                    # winner (oldest last win, ties by passing rank)
+                    # instead of gracing. Otherwise, as before, the
+                    # lowest-rank hosted winner takes over.
+                    if _r48_all_recent:
+                        _r48_hsorted = sorted(
+                            _hosted,
+                            key=lambda p: (_r48_recent.get(str(p[2]), 0), p[0]))
+                        _t, _row, _mid_h = _r48_hsorted[0]
+                    else:
+                        _hosted.sort(key=lambda p: p[0])
+                        _t, _row, _mid_h = _hosted[0]
                     winner_row = _row
                     winner_miner_id = _mid_h
                     winner_elect_size = int(_row["size"])
@@ -12284,33 +13499,43 @@ class PoSWConsensus:
                     if _liv:
                         winner_row = _liv
                     winner = winner_row["maze_id"]
-                    logger.info(f"[PoSW] IDEA5-LIVENESS-1/2 takeover (raw rank {raw_rank}): unhosted winner -> {str(winner)[:16]}")
+                    logger.info(f"[PoSW] IDEA5-LIVENESS-1/2 takeover (raw rank {raw_rank}): unhosted winner -> {str(winner)[:16]}" + (" [R48-FIX5 least-recent hosted; all candidates won recently]" if _r48_all_recent else ""))
                 elif _hosted:
                     logger.info(f"[PoSW] Winner unhosted; grace period (raw rank {raw_rank}) — waiting for its host to seal block {block_id}")
                     self.node._next_block_time = time.time() + 1.0
                     return False
                 else:
-                    _live_peer = False
-                    try:
-                        if winner_miner_id:
-                            _rows = await self.db.fetch(
-                                "SELECT proof FROM blocks WHERE id >= ? ORDER BY id DESC LIMIT 20",
-                                max(0, int(block_id) - 20))
-                            for _r in (_rows or []):
-                                _pj = _r.get("proof") if isinstance(_r, dict) else _r[0]
-                                try:
-                                    _pw = (json.loads(_pj) or {}).get("winner")
-                                except Exception:
-                                    _pw = None
-                                if _pw and str(_pw) == str(winner_miner_id):
-                                    _live_peer = True
-                                    break
-                    except Exception:
-                        _live_peer = False
+                    _live_peer = bool(winner_miner_id and str(winner_miner_id) in _r48_recent)
                     if _live_peer:
-                        logger.info(f"[PoSW] Winner {str(winner)[:16]} is hosted by live peer {str(winner_miner_id)[:16]} (won a recent block) — deferring, not skipping block {block_id}")
-                        self.node._next_block_time = time.time() + 1.0
-                        return False
+                        # R48-FIX5-3: every candidate won recently, so
+                        # rank escalation can never draw a non-recent
+                        # winner and deferring loops forever. Take the
+                        # LEAST-RECENT winner instead — but only if
+                        # this node hosts it (a seal needs its live
+                        # WS; there is no cross-node produce path). An
+                        # unhosted least-recent winner still defers.
+                        if _r48_all_recent:
+                            _r48_lr = sorted(
+                                _r48_cands,
+                                key=lambda p: (_r48_recent.get(str(p[2]), 0), p[0]))[0]
+                            _lr_t, _lr_row, _lr_mid = _r48_lr
+                            if _lr_mid and _lr_mid in self.node.miner_websockets:
+                                winner_row = _lr_row
+                                winner_miner_id = _lr_mid
+                                winner_elect_size = int(_lr_row["size"])
+                                _liv = await self.maze_repo.get_by_maze_id(str(_lr_row.get("maze_id", "")))
+                                if _liv:
+                                    winner_row = _liv
+                                winner = winner_row["maze_id"]
+                                logger.info(f"[PoSW] IDEA5-LIVENESS-1/2 takeover (raw rank {raw_rank}): unhosted winner -> {str(winner)[:16]} [R48-FIX5 least-recent; all candidates won recently]")
+                            else:
+                                logger.info(f"[PoSW] Winner {str(winner)[:16]} is hosted by live peer {str(winner_miner_id)[:16]} (won a recent block) — deferring, not skipping block {block_id} [R48-FIX5: all candidates won recently; least-recent {str(_lr_mid)[:16] if _lr_mid else None} unhosted here]")
+                                self.node._next_block_time = time.time() + 1.0
+                                return False
+                        else:
+                            logger.info(f"[PoSW] Winner {str(winner)[:16]} is hosted by live peer {str(winner_miner_id)[:16]} (won a recent block) — deferring, not skipping block {block_id}")
+                            self.node._next_block_time = time.time() + 1.0
+                            return False
                     logger.warning(f"[PoSW] Winner {str(winner)[:16]} (rank {rank}/raw {raw_rank}) not hosted here — skipping block {block_id} (IDEA5-LIVENESS-1)")
                     if raw_rank < len(passing):
                         _next = prev_ts + BLOCK_TIME + (raw_rank + 1) * SLOT_TIMEOUT + 0.5
@@ -12345,10 +13570,55 @@ class PoSWConsensus:
                         continue
             except Exception:
                 _seal_sizes = {}
+            # R56 (SEAL-SIZE-2): build the snapshot attestation map
+            # (maze_attestations last_size) once, the same source R28
+            # consults when it resolves a maze's actual size. R55 used
+            # only the sealed-blocks walk, which returns None for a
+            # foreign/snapshot-learned maze with no sealed maze_updates;
+            # R55 then fell back to the live row (10) while R28 resolved
+            # 9 from the attestation map, so the block still failed --
+            # and the lottery-candidate loop rejects the block for ANY
+            # stale candidate, not just the winner.
+            _r56_snap_att = {}
+            try:
+                for _sa in (await self.maze_attestation_repo.get_all() or []):
+                    _sm = str(_sa.get("maze_id", "") or "")
+                    if _sm:
+                        _r56_snap_att[_sm] = int(_sa.get("last_size", 0) or 0)
+            except Exception:
+                _r56_snap_att = {}
             _r29_pos = []
             for _row in candidate_rows:
                 _rmid = str(_row.get("maze_id", ""))
-                _rsz = _seal_sizes.get(_rmid)
+                # R56: resolve the size with the SAME resolver R28 uses
+                # (_resolve_actual_maze_size: block updates, proof, proven
+                # walk, snapshot attestation map). The live row reflects
+                # unsealed growths/shrinks and diverges from sealed state;
+                # an attestation/candidate built from the live size fails
+                # R28 whenever they diverge (live 10 vs sealed 9 -> block
+                # 19 stuck). Fall back to the live row only when the full
+                # resolver returns None (brand-new maze, no provenance).
+                _rsz = None
+                try:
+                    # R57 (SEAL-SIZE-3): pass the pending maze updates
+                    # that WILL be sealed in this block as the block's
+                    # maze_updates. R28's resolver checks this block's
+                    # updates FIRST; an empty list made R56 fall to the
+                    # sealed-blocks walk, which returns the LAST sealed
+                    # size and is stale when a pending shrink/growth is
+                    # being sealed right now (live 19 after a shrink,
+                    # walk says 20, R28 expects 19). _pending_maze_updates
+                    # is the same list _stage_block_candidate puts into
+                    # the block, so the resolver now sees step 1 exactly
+                    # as R28 will.
+                    _r57_pend = list(getattr(self, "_pending_maze_updates", None) or [])
+                    _r56_blk = {"id": int(block_id), "maze_updates": _r57_pend, "attestation_proof": []}
+                    _rsz = await self._resolve_actual_maze_size(_rmid, _r56_blk, _snap_att=_r56_snap_att, _fallback_to_min=False)
+                    _rsz = _valid_maze_size(_rsz)
+                except Exception:
+                    _rsz = None
+                if _rsz is None:
+                    _rsz = _seal_sizes.get(_rmid)
                 if _rsz is None:
                     try:
                         _rsz = int(_row.get("size", 0) or 0)
@@ -12411,6 +13681,162 @@ class PoSWConsensus:
 
             # R28: no cap, so no work-proof/clamp. attestation_proof stays empty.
             _att_proof = []
+
+            # F6 (R50) SEAL-ATTEST-PROOF-1: seal the winner's own growth
+            # proof in the block. A follower with no local history cannot
+            # resolve the attested size from sealed maze_updates (they live
+            # in old blocks it never stored), so the block must carry its
+            # own proof: the catch record for (winner maze, attested size).
+            # Freshest pending-list match first (a catch not yet sealed),
+            # then the producer's maze_proofs store (latest sealed record
+            # for that size -- a ghost shrink back to an already-proven
+            # size is proven by the original catch, same as FIX 2).
+            # FAIL OPEN: no record (snapshot-synced producer, or a size-5
+            # maze with no growth) leaves attestation_proof [] -- the seal
+            # is never blocked for a missing proof; followers with history
+            # still verify exactly as before. Only a nonce-bearing record
+            # whose new_size equals the attested size is attached.
+            try:
+                _f6_size = int(maze_attestation.get("size", 0) or 0)
+                _f6_mid = str(maze_attestation.get("maze_id", "") or "")
+                if _f6_size > MIN_MAZE_SIZE and _f6_mid:
+                    _f6_rec = None
+                    for _pu in reversed(list(self._pending_maze_updates or [])):
+                        if not isinstance(_pu, dict):
+                            continue
+                        if str(_pu.get("maze_id") or _pu.get("miner_id") or "") != _f6_mid:
+                            continue
+                        if _valid_maze_size(_pu.get("new_size")) != _f6_size:
+                            continue
+                        if _pu.get("caught_at_nonce") is not None:
+                            _f6_rec = dict(_pu)
+                            break
+                    if _f6_rec is None:
+                        _mpr6 = getattr(self.node, "maze_proof_repo", None)
+                        if _mpr6 is not None:
+                            try:
+                                _pr6 = await _mpr6.get_for_size(_f6_mid, _f6_size)
+                                if _pr6:
+                                    _pj6 = _pr6.get("proof_json", "") if isinstance(_pr6, dict) else ""
+                                    _rec6 = json.loads(_pj6) if isinstance(_pj6, str) and _pj6 else None
+                                    if (isinstance(_rec6, dict) and _rec6.get("caught_at_nonce") is not None
+                                            and _valid_maze_size(_rec6.get("new_size")) == _f6_size):
+                                        _f6_rec = dict(_rec6)
+                            except Exception:
+                                _f6_rec = None
+                    if isinstance(_f6_rec, dict):
+                        _att_proof = [dict(_f6_rec)]
+                        logger.info(
+                            f"[SEAL-ATTEST-PROOF-1] block {block_id} maze {_f6_mid[:16]} "
+                            f"size {_f6_size} proof attached "
+                            f"(nonce {_f6_rec.get('caught_at_nonce')})"
+                        )
+                    # R51 (R28 every-candidate): attach a catch record
+                    # for EVERY sealed lottery candidate, not just the
+                    # winner. The follower's every-candidate R28 check
+                    # resolves each candidate the same way as the winner
+                    # (this block's maze_updates, then attestation_proof
+                    # step 1b, then the proven walk) -- and a foreign
+                    # candidate's growth is invisible to every one of
+                    # those sources except the proof carried in the block
+                    # itself, exactly like the winner's case in F6.
+                    # Source per candidate is the same as the winner's:
+                    # freshest pending-list match first, then maze_proofs
+                    # (get_for_size). Only a nonce-bearing record whose
+                    # new_size equals the candidate's sealed size is
+                    # attached. FAIL OPEN per candidate: a missing record
+                    # (size learned from a REG row with no validated
+                    # catch behind it) skips that candidate only -- the
+                    # seal is never blocked and no candidate seal guard
+                    # is added. _pos is the final R29-re-resolved
+                    # candidate list, i.e. exactly what lottery_draw
+                    # seals. Wrapped in its own try so a candidate
+                    # lookup failure can never wipe the winner's proof.
+                    try:
+                        _r51_seen = {_f6_mid.lower()} if _f6_mid else set()
+                        _r51_mpr = getattr(self.node, "maze_proof_repo", None)
+                        for _r51_w, _r51_row in (list(_pos) or []):
+                            try:
+                                _r51_mid = str((_r51_row or {}).get("maze_id", "") or "")
+                                _r51_sz = _valid_maze_size((_r51_row or {}).get("size", 0))
+                                if not _r51_mid or _r51_sz is None or _r51_sz <= MIN_MAZE_SIZE:
+                                    continue
+                                if _r51_mid.lower() in _r51_seen:
+                                    continue
+                                _r51_seen.add(_r51_mid.lower())
+                                _r51_rec = None
+                                for _r51_pu in reversed(list(self._pending_maze_updates or [])):
+                                    if not isinstance(_r51_pu, dict):
+                                        continue
+                                    if str(_r51_pu.get("maze_id") or _r51_pu.get("miner_id") or "") != _r51_mid:
+                                        continue
+                                    if _valid_maze_size(_r51_pu.get("new_size")) != _r51_sz:
+                                        continue
+                                    if _r51_pu.get("caught_at_nonce") is not None:
+                                        _r51_rec = dict(_r51_pu)
+                                        break
+                                if _r51_rec is None and _r51_mpr is not None:
+                                    try:
+                                        _r51_pr = await _r51_mpr.get_for_size(_r51_mid, _r51_sz)
+                                        if _r51_pr:
+                                            _r51_pj = _r51_pr.get("proof_json", "") if isinstance(_r51_pr, dict) else ""
+                                            _r51_r = json.loads(_r51_pj) if isinstance(_r51_pj, str) and _r51_pj else None
+                                            if (isinstance(_r51_r, dict) and _r51_r.get("caught_at_nonce") is not None
+                                                    and _valid_maze_size(_r51_r.get("new_size")) == _r51_sz):
+                                                _r51_rec = dict(_r51_r)
+                                    except Exception:
+                                        _r51_rec = None
+                                if isinstance(_r51_rec, dict):
+                                    _att_proof.append(dict(_r51_rec))
+                                    logger.info(
+                                        f"[R51-CAND-PROOF-1] block {block_id} candidate {_r51_mid[:16]} "
+                                        f"size {_r51_sz} proof attached "
+                                        f"(nonce {_r51_rec.get('caught_at_nonce')})"
+                                    )
+                            except Exception as _r51_e:
+                                logger.warning(f"[R51-CAND-PROOF-1] block {block_id} candidate proof lookup failed ({_r51_e}) -- sealing without that candidate's proof")
+                                continue
+                    except Exception as _r51_e:
+                        logger.warning(f"[R51-CAND-PROOF-1] block {block_id} candidate proof attach failed ({_r51_e}) -- sealing with winner proof only")
+            except Exception as _f6_e:
+                logger.warning(f"[SEAL-ATTEST-PROOF-1] block {block_id} proof lookup failed ({_f6_e}) -- sealing without attestation_proof")
+                _att_proof = []
+
+            # R50-LOTTERY-1 seal guard: a foreign winner whose
+            # attested size has no catch proof on this node must
+            # NOT seal -- followers would reject the block under
+            # R28-STRICT-SIZE (no maze-growth provenance), forking
+            # the chain. The F6 attach above looked for exactly
+            # that proof (pending list, then maze_proofs); an empty
+            # _att_proof for a foreign winner above size 5 means
+            # the size came from a snapshot adopt with no replayed
+            # catch behind it. Defer the seal so the win is retried
+            # after the proof arrives via signed-move replay or REG
+            # gossip. (Local winners always have their catch in the
+            # pending list; FIX 2 below blocks those seals too if
+            # the proof is missing, so this guard only fires for
+            # foreign winners with no pending record at all.)
+            # R51: the guard is about the WINNER's proof, not the list
+            # being non-empty -- attestation_proof now also carries
+            # candidate proofs, so a foreign winner with no proof of
+            # its own must still defer even when candidate proofs are
+            # present (otherwise the block seals unprovable and
+            # followers reject it under the winner R28 check).
+            _r51_win_mid = str(maze_attestation.get("maze_id", "") or "")
+            _r51_win_sz = _valid_maze_size(maze_attestation.get("size", 0))
+            _r51_win_proof = (
+                _r51_win_sz is not None and any(
+                    isinstance(_e, dict)
+                    and str(_e.get("maze_id") or _e.get("miner_id") or "") == _r51_win_mid
+                    and _valid_maze_size(_e.get("new_size")) == _r51_win_sz
+                    and _e.get("caught_at_nonce") is not None
+                    for _e in (_att_proof or [])))
+            if _r50_foreign_winner and int(maze_attestation.get("size", 0) or 0) > MIN_MAZE_SIZE and not _r51_win_proof:
+                logger.warning(
+                    f"[R50-SEAL-GUARD-1] block {block_id} foreign winner {winner_miner_id[:16]} size {maze_attestation.get('size')} has no catch proof on this node -- deferring seal"
+                )
+                self.node._next_block_time = time.time() + BLOCK_TIME
+                return False
 
             # FIX 2 (growth without a catch proof): every block must carry
             # the catch proof for every growth event it contains, in the
@@ -12539,8 +13965,10 @@ class PoSWConsensus:
             # so the signing wait that follows runs with the DB lock free and moves
             # and state syncs proceed while the miner signs.
             staged = None
+            _r50_s1_t0 = time.monotonic()
             try:
                 async with await self.node.db.transaction():
+                    _r50_s1_txwait = time.monotonic() - _r50_s1_t0
                     staged = await self._stage_block_candidate(
                         block_id, prev_hash, winner_miner_id, maze_attestation,
                         _att_proof, _stamped_ts,
@@ -12548,6 +13976,11 @@ class PoSWConsensus:
                         lottery_draw=_lottery_draw)
                     raise _StageRollback()
             except _StageRollback:
+                _r50_s1_dt = time.monotonic() - _r50_s1_t0
+                if _r50_s1_dt > 5.0:
+                    logger.info(f"[R50-STAGE-TIME] block {block_id}: STAGE-1 total={_r50_s1_dt:.1f}s tx_acquire={_r50_s1_txwait:.1f}s")
+                else:
+                    logger.debug(f"[R50-STAGE-TIME] block {block_id}: STAGE-1 total={_r50_s1_dt:.1f}s tx_acquire={_r50_s1_txwait:.1f}s")
                 pass
 
             unsigned_block = staged["unsigned_block"]
@@ -12599,430 +14032,150 @@ class PoSWConsensus:
                 self.node._block_sign_futures[winner_miner_id] = future
                 # V10: nodes cannot be miners — the winner is always an
                 # external miner; the block is signed over its WS.
-                await self.node.send_to_miner(winner_miner_id, {
-                    "type": "produce_block",
-                    "block": unsigned_block,
-                    "pending_txs": [tx['tx_hash'] for tx in executed_txs],
-                    "prev_hash": prev_hash,
-                    "height": block_id,
-                })
+                # R49-FIX4B-1: capture the live websocket object the block
+                # is about to be sent on. At the 60 s timeout the current
+                # miner_websockets entry is compared with this object: a
+                # different object (miner reconnected) or no entry (socket
+                # gone) means the delivery channel died during the wait.
+                _r49_send_ws = self.node.miner_websockets.get(winner_miner_id)
+                # R50-LOTTERY-1: a foreign winner is delivered by
+                # relay -- MSG_SIGN_REQ to the host peer, which
+                # sends the identical produce_block to its local
+                # miner and returns the signed block. _r49_send_ws
+                # stays the local socket (None for a foreign
+                # winner); the timeout branch below treats a relay
+                # timeout per the host's assessment (see
+                # _R50RelayTimeoutError). A failed enqueue is a
+                # delivery failure, exactly like a dead local
+                # socket: no slash, redraw.
+                if _r50_foreign_winner:
+                    _r48_delivered = await self.node._r50_send_sign_req(
+                        _r50_host_peer, winner_miner_id, unsigned_block,
+                        [tx['tx_hash'] for tx in executed_txs],
+                        prev_hash, block_id)
+                else:
+                    _r48_delivered = await self.node.send_to_miner(winner_miner_id, {
+                        "type": "produce_block",
+                        "block": unsigned_block,
+                        "pending_txs": [tx['tx_hash'] for tx in executed_txs],
+                        "prev_hash": prev_hash,
+                        "height": block_id,
+                    })
+                if not _r48_delivered:
+                    # R48-FIX4-DELIVERY-1: the block never reached the
+                    # miner (dead socket / no websocket) — that is the
+                    # node's failure, not a signing refusal. No slash
+                    # and no 60 s wait: drop the future, roll the
+                    # credit back and redraw. A miner cannot be blamed
+                    # for a block it never received.
+                    self.node._block_sign_futures.pop(winner_miner_id, None)
+                    self.node._late_sign_hold.pop(block_id, None)
+                    logger.warning(f"[R48-FIX4-DELIVERY] produce_block to {winner_miner_id[:16]} was not delivered for block {block_id} — skipping block, no slash")
+                    await _rollback_producer_credit()
+                    self.node._next_block_time = time.time() + BLOCK_TIME
+                    return False
+                # R48-FIX4-LATE-1: retain the staged block so a
+                # signature arriving after the 60 s wait can still be
+                # accepted (late check at the top of produce_block
+                # and the block_signed handler). Dropped on seal, on
+                # delivery failure, and when the refusal is finalised
+                # at redraw.
+                self.node._late_sign_hold[block_id] = {
+                    "winner_miner_id": winner_miner_id,
+                    "unsigned_block": unsigned_block,
+                    "staged": staged,
+                    "lottery_draw": _lottery_draw,
+                    "maze_attestation": maze_attestation,
+                    "_stamped_ts": _stamped_ts,
+                    "computed_shrink_factor": computed_shrink_factor,
+                    "_seal_wallet": _seal_wallet,
+                    "_seal_pre_bal": _seal_pre_bal,
+                }
                 signed_block = await asyncio.wait_for(future, timeout=60)
                 self.node._block_sign_futures.pop(winner_miner_id, None)
+                self.node._late_sign_hold.pop(block_id, None)
                 stripped = {k: v for k, v in signed_block.items() if k not in CONSENSUS_EXCLUDED_FIELDS}
                 block_hash = hashlib.sha256(canonical_json_bytes(stripped)).hexdigest()
             except asyncio.TimeoutError:
                 self.node._block_sign_futures.pop(winner_miner_id, None)
                 self.node._sign_timeout_total += 1
-                logger.warning(f"[PoSW] Miner {winner_miner_id[:16]} timed out producing block — skipping block {block_id}")
-                await self._slash_signing_refusal(winner_miner_id)
+                # R48-FIX4-TIMEOUT-1: no slash here. The block was
+                # delivered; the miner may still sign late (a frozen
+                # event loop can delay the reply past 60 s). The hold
+                # above is kept: a valid late signature seals the
+                # block with no slash, and if none arrives by the next
+                # attempt for this block the refusal is finalised
+                # (slashed) at redraw — see the top of produce_block.
+                # R49-FIX4B-2: socket-death check at the 60 s timeout
+                # (F2: miner4 signed block 285 but the signature never
+                # arrived -- its connection had dropped mid-wait -- and
+                # the redraw slashed it for "never signed"). The block
+                # was delivered on _r49_send_ws; if the winner's socket
+                # is gone, replaced (reconnected), or provably dead now,
+                # the delivery channel died during the wait, so this is
+                # a delivery failure, not a refusal: flag the hold and
+                # the redraw skips the refusal slash. If the very same
+                # socket is still live, the refusal path is unchanged.
+                # A half-open TCP peer (no RST/FIN) is provable by none
+                # of these probes -- that case can still slash (known
+                # fix-6 limitation), exactly as before.
+                _r49_dead_reason = ""
+                if _r50_foreign_winner:
+                    # R50-LOTTERY-1: a relayed delivery has no local
+                    # socket, so the dead-socket probes below would
+                    # always fire. The host's assessment decides: a
+                    # RESP-timeout (host delivered, miner silent
+                    # 50 s) is a genuine refusal -- unless the host
+                    # peer is gone now, in which case the request
+                    # may never have reached the miner. No RESP at
+                    # all (plain 60 s wait_for timeout) is a
+                    # delivery failure, never a refusal.
+                    if isinstance(e, _R50RelayTimeoutError):
+                        if self.node._r50_foreign_host_peer(winner_miner_id) is None:
+                            _r49_dead_reason = "relay host gone at timeout (request may never have reached the miner)"
+                    else:
+                        _r49_dead_reason = "relay host did not reply within 60 s (request may never have reached the miner)"
+                else:
+                    _r49_cur_ws = self.node.miner_websockets.get(winner_miner_id)
+                    if _r49_cur_ws is None:
+                        _r49_dead_reason = "no websocket for winner at timeout (socket gone)"
+                    elif _r49_cur_ws is not _r49_send_ws:
+                        _r49_dead_reason = "winner reconnected during the wait (websocket object replaced)"
+                    elif self.node._miner_ws_transport_dead(_r49_cur_ws):
+                        _r49_dead_reason = "current socket provably dead (transport closing)"
+                if _r49_dead_reason:
+                    _r49_hold = self.node._late_sign_hold.get(block_id)
+                    if _r49_hold is not None:
+                        _r49_hold["r49_delivery_failed"] = True
+                        _r49_hold["r49_delivery_reason"] = _r49_dead_reason
+                    logger.warning(f"[R49-FIX4B] Miner {winner_miner_id[:16]} timed out producing block {block_id} -- delivery channel died during the wait ({_r49_dead_reason}); holding for a late signature, no refusal slash at redraw")
+                else:
+                    logger.warning(f"[PoSW] Miner {winner_miner_id[:16]} timed out producing block — skipping block {block_id} (no slash yet; holding for a late signature)")
                 await _rollback_producer_credit()
                 self.node._next_block_time = time.time() + BLOCK_TIME
                 return False
             except Exception as e:
                 self.node._block_sign_futures.pop(winner_miner_id, None)
+                self.node._late_sign_hold.pop(block_id, None)
                 logger.error(f"[PoSW] Error receiving signed block from {winner_miner_id[:16]}: {e} — skipping block {block_id}")
                 # MINER-MEDIUM-3: a transport/transient error is not a
-                # refusal - no slash. Only the 60 s timeout above slashes.
+                # refusal - no slash. A delivered timeout is slashed
+                # at redraw (R48-FIX4-TIMEOUT-1), not here either.
                 await _rollback_producer_credit()
                 self.node._next_block_time = time.time() + BLOCK_TIME
                 return False
 
 
-            # TX-LOCK-RELEASE-1 Stage 2: re-stage inside a fresh transaction with
-            # exactly the Stage 1 txs, verify the re-staged state root matches the
-            # signed block, then run the post-signing checks and seal — all
-            # inside this transaction (the seal stays nested). R30: the
-            # tamper check and the self-verify ran lock-free just above,
-            # so this transaction holds the lock only for the fast
-            # re-stage + seal, never for a maze generation.
-            # R30: tamper check + self-verify run BEFORE the Stage-2
-            # transaction, lock-free. verify_block_proof is a pure
-            # function of the block bytes + the maze cache + immutable
-            # sealed history: its only live-row reads are
-            # get_by_maze_id(miner_id), which can never match a maze_id
-            # (miner ids are PC_..., maze ids are pubkeys), so they
-            # always return None; the growth check reduces to a
-            # block-bytes predicate and the provenance comparison never
-            # runs. The signed_blocks / miner_repo reads are stable (no
-            # concurrent seal under blockexecutionlock) and the proven
-            # walk is historical. A move landing during verify therefore
-            # cannot change the outcome. Running verify inside the tx
-            # held _sqlite_lock for 17-240 s on a cold cache (one maze
-            # generation is 16 s at size 15, 54-72 s at 19, ~120 s at
-            # 22), blocking every move's DB access past the 30 s move
-            # timeout. The re-stage state-root check below stays inside
-            # the tx and still guards the seal. No check is weakened
-            # or reordered past the seal — verify runs first, seal
-            # second, exactly as before, only the lock is free during
-            # verify. On failure here there is nothing to roll back
-            # (no tx open yet) — same skip as the in-tx path.
-            if signed_block and signed_block.get("hash") == block_hash and verify_signature_bytes(signed_block.get("producer_pub", ""), bytes.fromhex(block_hash), signed_block.get("signature", "")):
-                _compare_fields = ("id", "phash", "ts", "transactions", "state_root", "maze_updates", "maze_attestation", "reward_wallet", "reward", "winner", "miners", "slashes")
-                tampered = False
-                for _fk in _compare_fields:
-                    if signed_block.get(_fk) != unsigned_block.get(_fk):
-                        logger.warning(f"[PoSW] Miner returned altered block — rejecting (field '{_fk}' differs)")
-                        tampered = True
-                        break
-                if tampered:
-                    self.node._next_block_time = time.time() + BLOCK_TIME
-                    await _rollback_producer_credit()
-                    return False
-                block = signed_block
-                block["finalized"] = False
-                block_signed = True
-                logger.info(f"[PoSW] Received valid signed block from miner {winner_miner_id[:16]}")
-            else:
-                logger.warning(f"[PoSW] Signed block from {winner_miner_id[:16]} failed validation — skipping block {block_id}")
-                self.node._next_block_time = time.time() + BLOCK_TIME
-                await _rollback_producer_credit()
-                return False
-            # run the same consensus verify followers use
-            try:
-                if not await self.node.verify_block_proof(block):
-                    logger.warning(
-                        f"[SEAL-SELF-VERIFY-1] block {block_id} failed verify_block_proof — "
-                        f"not sealing (followers would reject)"
-                    )
-                    self.node._next_block_time = time.time() + BLOCK_TIME
-                    await _rollback_producer_credit()
-                    return False
-            except Exception as _sv_e:
-                logger.error(
-                    f"[SEAL-SELF-VERIFY-1] block {block_id} verify raised "
-                    f"{type(_sv_e).__name__}: {_sv_e} — not sealing"
-                )
-                self.node._next_block_time = time.time() + BLOCK_TIME
-                await _rollback_producer_credit()
-                return False
-
-            try:
-                async with await self.node.db.transaction():
-                    staged2 = await self._stage_block_candidate(
-                        block_id, prev_hash, winner_miner_id, maze_attestation,
-                        _att_proof, _stamped_ts,
-                        computed_shrink_factor, _seal_wallet, _seal_pre_bal,
-                        tx_list=executed_txs,
-                        slashes=list(unsigned_block.get("slashes") or []),
-                        pending_snap=staged["_pending_snap"],
-                        final_rows=staged["_final_rows"], lottery_draw=_lottery_draw)
-                    if staged2["state_root"] != unsigned_block.get("state_root"):
-                        logger.warning(
-                            f"[TX-LOCK-RELEASE-1] block {block_id} re-staged state root "
-                            f"{str(staged2['state_root'])[:16]} != signed "
-                            f"{str(unsigned_block.get('state_root'))[:16]} — maze changed "
-                            f"during the signing window, skipping block"
-                        )
-                        await self.node.db.rollback()
-                        await _rollback_producer_credit()
-                        self.node._next_block_time = time.time() + BLOCK_TIME
-                        return False
-                    # Refresh the staged values from the re-stage. The rollback
-                    # closure above reads these, so it must see Stage 2 values.
-
-                    unsigned_block = staged2["unsigned_block"]
-                    executed_txs = staged2["executed_txs"]
-                    total_fees = staged2["total_fees"]
-                    total_reward = staged2["total_reward"]
-                    state_root = staged2["state_root"]
-                    _pending_snap = staged2["_pending_snap"]
-                    _final_state = staged2["_final_state"]
-                    _att_proof = staged2["_att_proof"]
-                    reward_credited = staged2["reward_credited"]
-                    winner_miner = staged2["winner_miner"]
-                    snapshot_dirty = staged2["snapshot_dirty"]
-                    _full_snap = staged2["_full_snap"]
-                    computed_merkle_root = staged2["computed_merkle_root"]
-                    _reward_wallet = staged2["_reward_wallet"]
-                    base_reward = staged2["base_reward"]
-                    producer_base_reward = staged2["producer_base_reward"]
-                    had_contract_deploy = staged2["had_contract_deploy"]
-                    _blk_gas = staged2["_blk_gas"]
-
-                    # that must NOT be treated as equivocation (it previously
-                    if self.db.db_type == "sqlite":
-                        prior = await self.db.fetchrow("SELECT block_hash FROM signed_blocks WHERE miner_id = ? AND block_id = ?", winner_miner_id, block_id)
-                    else:
-                        prior = await self.db.fetchrow("SELECT block_hash FROM signed_blocks WHERE miner_id = $1 AND block_id = $2", winner_miner_id, block_id)
-                    if prior and prior.get('block_hash') != block_hash:
-                        prior_block = await self.block_repo.get_by_id(block_id)
-                        if prior_block is None:
-                            if self.db.db_type == "sqlite":
-                                await self.db.execute_dml("DELETE FROM signed_blocks WHERE miner_id = ? AND block_id = ?", winner_miner_id, block_id)
-                            else:
-                                await self.db.execute_dml("DELETE FROM signed_blocks WHERE miner_id = $1 AND block_id = $2", winner_miner_id, block_id)
-                        elif (prior_block.get('phash') != unsigned_block['phash']
-                              or prior_block.get('tx_hashes') != unsigned_block['tx_hashes']):
-                            await self._slash_equivocation(winner_miner_id, block_id, prior.get('block_hash'), block_hash)
-                            await self.node.db.rollback()
-                            await _rollback_producer_credit()
-                            return False
-                    if self.db.db_type == "sqlite":
-                        await self.db.execute_dml(
-                            "INSERT OR REPLACE INTO signed_blocks (miner_id, block_id, block_hash, signed_at) VALUES (?,?,?,?)",
-                            winner_miner_id, block_id, block_hash, time.time())
-                    else:
-                        await self.db.execute_dml(
-                            "INSERT INTO signed_blocks (miner_id, block_id, block_hash, signed_at) VALUES ($1,$2,$3,$4) ON CONFLICT (miner_id, block_id) DO UPDATE SET block_hash=$3, signed_at=$4",
-                            winner_miner_id, block_id, block_hash, time.time())
-                    # R30: the tamper check and the self-verify already ran
-                    # lock-free before this transaction (block / block_signed
-                    # set there). Nothing to re-check here.
-
-                    try:
-                        _svf_block_id = int(block.get("id", 0))
-                        if svf_active_at(_svf_block_id):
-                            _ev_epoch = _svf_block_id // SVF_EPOCH_BLOCKS
-                            try:
-                                _ev = compute_block_evidence(block, _svf_block_id)
-                                self.node.svf_evidence_store.setdefault(_ev_epoch, []).append(_ev)
-                                _epoch_recs = self.node.svf_evidence_store.get(_ev_epoch, [])
-                                _root = _svf_epoch_root_if_complete(_epoch_recs, _ev_epoch)
-                                if _root is not None:
-                                    self.node.svf_epoch_roots[_ev_epoch] = (_root, SVF_EPOCH_BLOCKS)
-                                    logger.debug(f"[SVF] block {_svf_block_id}: epoch {_ev_epoch} complete, root recorded")
-                                logger.debug(f"[SVF] block {_svf_block_id}: evidence recorded for epoch {_ev_epoch}")
-                            except SVFReject as _ev_rej:
-                                self.node.svf_evidence_store.setdefault(_ev_epoch, []).append(None)
-                                logger.debug(f"[SVF] block {_svf_block_id}: no attestation evidence (genesis-like), epoch {_ev_epoch}")
-                            except Exception as _ev_e:
-                                # Consensus-relevant extraction error: fail closed.
-                                raise AuxStateError(f"SVF evidence extraction failed for block {_svf_block_id}: {_ev_e}") from _ev_e
-
-                            _block_certs = block.get("svf_epoch_certificates") or []
-                            if _block_certs:
-                                _cert = _block_certs[0]
-                                _cert_epoch = int(_cert.get("evidence_epoch", -1))
-                                if _cert_epoch >= 0:
-                                    self.node.svf_certificates[_cert_epoch] = {
-                                        "evidence_epoch": _cert_epoch,
-                                        "anchor_block_hash": _cert.get("anchor_block_hash", ""),
-                                        "evidence_root": _cert.get("evidence_root", ""),
-                                        "group_pubkey": _cert.get("group_pubkey", ""),
-                                        "threshold_signature": _cert.get("threshold_signature") or _cert.get("signature", ""),
-                                        "inclusion_block": _svf_block_id,
-                                        "usable_from": _svf_block_id + 1,
-                                    }
-                                    logger.debug(f"[SVF] block {_svf_block_id}: certificate for epoch {_cert_epoch} usable from block {_svf_block_id + 1}")
-                        async with await self.node.db.transaction():
-                            await self.block_repo.create(block)
-                            if reward_credited and winner_miner is not None:
-                                await self.balance_repo.add(winner_miner['wallet'], total_reward)
-                            if svf_active_at(_svf_block_id):
-                                _ev_epoch = _svf_block_id // SVF_EPOCH_BLOCKS
-                                _epoch_recs = self.node.svf_evidence_store.get(_ev_epoch, [])
-                                for _ev in _epoch_recs:
-                                    if _ev is None:
-                                        continue
-                                    try:
-                                        _ev_rec = {
-                                            "epoch_id": _ev_epoch,
-                                            "height": _ev.block_id,
-                                            "block_hash": _ev.block_hash,
-                                            "winner_pubkey": _ev.winner_pubkey,
-                                            "attested_size": _ev.attested_size,
-                                            "attestation_weight": str(_ev.attestation_weight),
-                                            "growth_present": 1 if _ev.growth_present else 0,
-                                            "record_hash": _ev.record_hash.hex(),
-                                        }
-                                        if self.node.db.db_type == "sqlite":
-                                            await self.node.db.execute_dml(
-                                                "INSERT OR REPLACE INTO svf_evidence (epoch_id, height, block_hash, winner_pubkey, attested_size, attestation_weight, growth_present, record_hash) VALUES (?,?,?,?,?,?,?,?)",
-                                                _ev_rec["epoch_id"], _ev_rec["height"], _ev_rec["block_hash"], _ev_rec["winner_pubkey"],
-                                                _ev_rec["attested_size"], _ev_rec["attestation_weight"], _ev_rec["growth_present"],
-                                                _ev_rec["record_hash"])
-                                        else:
-                                            await self.node.db.execute_dml(
-                                                "INSERT INTO svf_evidence (epoch_id, height, block_hash, winner_pubkey, attested_size, attestation_weight, growth_present, record_hash) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (epoch_id, height) DO UPDATE SET block_hash=$3, winner_pubkey=$4, attested_size=$5, attestation_weight=$6, growth_present=$7, record_hash=$8",
-                                                _ev_rec["epoch_id"], _ev_rec["height"], _ev_rec["block_hash"], _ev_rec["winner_pubkey"],
-                                                _ev_rec["attested_size"], _ev_rec["attestation_weight"], _ev_rec["growth_present"],
-                                                _ev_rec["record_hash"])
-                                    except Exception:
-                                        pass
-                                _root = _svf_epoch_root_if_complete(_epoch_recs, _ev_epoch)
-                                if _root is not None:
-                                    _root_hex = _root.hex()
-                                    if self.node.db.db_type == "sqlite":
-                                        await self.node.db.execute_dml(
-                                            "INSERT OR REPLACE INTO svf_epoch_roots (epoch_id, root_hash, record_count, complete) VALUES (?,?,?,?)",
-                                            _ev_epoch, _root_hex, SVF_EPOCH_BLOCKS, 1)
-                                    else:
-                                        await self.node.db.execute_dml(
-                                            "INSERT INTO svf_epoch_roots (epoch_id, root_hash, record_count, complete) VALUES ($1,$2,$3,$4) ON CONFLICT (epoch_id) DO UPDATE SET root_hash=$2, record_count=$3, complete=$4",
-                                            _ev_epoch, _root_hex, SVF_EPOCH_BLOCKS, 1)
-                                _block_certs = block.get("svf_epoch_certificates") or []
-                                if _block_certs:
-                                    _cert = _block_certs[0]
-                                    _cert_epoch = int(_cert.get("evidence_epoch", -1))
-                                    if _cert_epoch >= 0:
-                                        _cert_sig = _cert.get("threshold_signature") or _cert.get("signature", "")
-                                        if self.node.db.db_type == "sqlite":
-                                            await self.node.db.execute_dml(
-                                                "INSERT OR REPLACE INTO svf_certificates (evidence_epoch, chain_id, committee_epoch, window_start_height, window_end_height, anchor_block_hash, evidence_root, group_public_key_id, threshold_signature, inclusion_block, usable_from) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                                                _cert_epoch, int(CHAIN_ID), 0, _cert_epoch * SVF_EPOCH_BLOCKS, _cert_epoch * SVF_EPOCH_BLOCKS + SVF_EPOCH_BLOCKS - 1,
-                                                _cert.get("anchor_block_hash", ""), _cert.get("evidence_root", ""),
-                                                _cert.get("group_pubkey", ""), _cert_sig, _svf_block_id, _svf_block_id + 1)
-                                        else:
-                                            await self.node.db.execute_dml(
-                                                "INSERT INTO svf_certificates (evidence_epoch, chain_id, committee_epoch, window_start_height, window_end_height, anchor_block_hash, evidence_root, group_public_key_id, threshold_signature, inclusion_block, usable_from) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (evidence_epoch) DO UPDATE SET chain_id=$2, committee_epoch=$3, window_start_height=$4, window_end_height=$5, anchor_block_hash=$6, evidence_root=$7, group_public_key_id=$8, threshold_signature=$9, inclusion_block=$10, usable_from=$11",
-                                                _cert_epoch, int(CHAIN_ID), 0, _cert_epoch * SVF_EPOCH_BLOCKS, _cert_epoch * SVF_EPOCH_BLOCKS + SVF_EPOCH_BLOCKS - 1,
-                                                _cert.get("anchor_block_hash", ""), _cert.get("evidence_root", ""),
-                                                _cert.get("group_pubkey", ""), _cert_sig, _svf_block_id, _svf_block_id + 1)
-                    except Exception as _seal_e:
-                        logger.error(f"[SEAL-CREDIT-ATOMIC-1] block {block_id} seal failed: {type(_seal_e).__name__}: {_seal_e} — rolling back producer credit (sibling race?)")
-                        await self.node.db.rollback()
-                        await _rollback_producer_credit()
-                        self.node._next_block_time = time.time() + BLOCK_TIME
-                        return False
-            except Exception as _stage2_e:
-                # An unhandled re-stage / post-signing failure. The Stage 2
-                # transaction already rolled back via __aexit__; revert the trie
-                # credit and defer. (The explicit return-False paths inside
-                # already handled their own rollback.)
-                logger.error(f"[TX-LOCK-RELEASE-1] block {block_id} Stage 2 failed: {type(_stage2_e).__name__}: {_stage2_e} — skipping block")
-                await _rollback_producer_credit()
-                self.node._next_block_time = time.time() + BLOCK_TIME
-                return False
-
-            try:
-                await self.maze_attestation_repo.upsert({
-                    "maze_id": maze_attestation["maze_id"],
-                    "last_size": int(maze_attestation["size"]),
-                    "last_block": int(block_id),
-                    "last_block_hash": str(block["hash"]),
-                    "pubkey": str(maze_attestation.get("pubkey", "")),
-                })
-            except Exception as _e:
-                logger.warning(f"[IDEA5-ATTEST] producer upsert failed for block {block_id}: {_e}")
-            # followers never replayed it and diverged.
-            for _tx in executed_txs:
-                await self.mempool.remove(_tx.get('tx_hash'))
-                try:
-                    _w = _tx.get('from_wallet', '')
-                    if _w:
-                        self.mempool.note_confirmed_nonce(_w, int(_tx.get('nonce', 0)) + 1)
-                        # Run15 durable nonce store: persist the confirmed
-                        # nonce so a restarted node reports the true next
-                        # nonce (the pruned transactions table cannot).
-                        try:
-                            await self.node._account_nonce_note(_w, int(_tx.get('nonce', 0)) + 1)
-                        except Exception as _ne:
-                            logger.warning(f"[PoSW] account_nonces store skipped tx {str(_tx.get('tx_hash') or '?')[:16]}: {_ne}")
-                except (TypeError, ValueError) as _le:
-                    # seal-path nonce wire must not be silent.
-                    logger.warning(f"[PoSW] confirmed-nonce wire skipped tx {str(_tx.get('tx_hash') or '?')[:16]}: {str(_le or '?')[:16]}")
-                    pass
-            root_query = "INSERT OR REPLACE INTO block_state_roots (block_id,state_root,receipt_root) VALUES (?,?,?)" if self.db.db_type == "sqlite" else "INSERT INTO block_state_roots (block_id,state_root,receipt_root) VALUES ($1,$2,$3) ON CONFLICT (block_id) DO UPDATE SET state_root=$2,receipt_root=$3"
-            await self.db.execute_dml(root_query, block_id, state_root, "0x" + "00" * 32)
-            await self.node.finality_gadget.on_block(block)
-            self.node.blocks.append(block)
-            self.node.height = block_id + 1
-            self.node.last_hash = block["hash"]
-            self.node._next_block_time = time.time() + BLOCK_TIME
-            self._height_last_advanced = time.time()
-            if winner_miner_id:
-                self.node.total_minted += producer_base_reward
-                await self.node.network_state_repo.set("total_minted", str(self.node.total_minted))
-                await self.node.db.execute_dml("UPDATE miners SET blocks = blocks + 1, rewards = rewards + ? WHERE miner_id = ?", total_reward, winner_miner_id)
-                # without this the counter is never cleared, so after MAX_MISSES
-                await self.node.db.execute_dml("UPDATE miners SET consecutive_misses = 0 WHERE miner_id = ?", winner_miner_id)
-            height_msg = {"type": "block_height_update", "height": self.node.height, "block_id": block_id}
-            for mid, mws in list(self.node.miner_websockets.items()):
-                try:
-                    await mws.send_json(height_msg)
-                except Exception as _le:
-                    # seal-path height broadcast must not be silent.
-                    logger.warning(f"[PoSW] height broadcast failed miner {str(mid or '?')[:16]}: {str(_le or '?')[:16]}")
-            # seal, its update never sealed, producer and follower tables
-            del self._pending_maze_updates[:len(_pending_snap)]
-            # Section 3 (Fix 2): retain this seal's own catch records in
-            # maze_proofs, so a later attestation of the same maze at that
-            # size can be proven from the producer's own store. The follower
-            # path (_append_block) already stores them for blocks it appends;
-            # the producer's seal path did not, so a node that sealed a block
-            # never had its own catch record to attach as attestation_proof.
-            try:
-                _mpr = getattr(self.node, 'maze_proof_repo', None)
-                if _mpr is not None:
-                    for _u in list(_pending_snap or []):
-                        if isinstance(_u, dict):
-                            _umid = _u.get("maze_id") or _u.get("miner_id")
-                            if _umid:
-                                await _mpr.upsert(_umid, _u, block_id)
-                    for _pu in (block.get("attestation_proof") or []):
-                        if isinstance(_pu, dict):
-                            _pmid = _pu.get("maze_id") or _pu.get("miner_id")
-                            if _pmid:
-                                await _mpr.upsert(_pmid, _pu, block_id)
-            except Exception as _mp_e:
-                logger.warning(f"[PoSW] seal maze_proof store failed block {block_id}: {_mp_e}")
-            for _ev in list(self._pending_slashes):
-                if await self.node._apply_slash_event(_ev, block_id):
-                    await self._kick_banned_socket(_ev.get("miner_id"), f"sealed {_ev.get('reason', 'slash')}")
-            self._pending_slashes.clear()
-            # MINER-MEDIUM-2: signing_refusal slashes queued during this
-            # round only become due at the NEXT seal, so a late signature
-            # arriving before then can still forgive them.
-            self._pending_slashes.extend(self._deferred_slashes)
-            self._deferred_slashes = []
-            try:
-                await self.node.db.execute_dml("DELETE FROM pending_maze_updates WHERE block_id <= ?", block_id)
-            except Exception as _le:
-                # seal-path ledger-maintenance handler must not be silent.
-                logger.warning(f"[PoSW] pending_maze_updates prune failed block {block_id}: {str(_le or '?')[:16]}")
-
-            if winner_miner_id:
-                logger.info(f"[PoSW] Block {block_id} won by {winner_miner_id[:16]}, reward={total_reward // SUBS} MCX")
-            else:
-                logger.info(f"[PoSW] Block {block_id} burned (no winner)")
-
-            await self.node.distribute_token_mining_rewards(block_id)
-            if block_id % self.epoch_length == 0:
-                await self._create_finality_checkpoint(block_id, self.node.last_hash)
-
-            # R21: cache the SEAL-TIME snapshot and persist it on
-            # EVERY seal — not only every SNAPSHOT_INTERVAL
-            # blocks. A node must be able to serve the tip's
-            # snapshot, and the tip is almost never a multiple
-            # of the interval. The cached / persisted snapshot
-            # is _full_snap in its RAW form (dict values as
-            # dicts, ints as ints) — the exact dict whose root
-            # is sealed into this block. The RAW form is what
-            # the receiving side's _load_state_snapshot expects
-            # (it calls .get() on the maze/attestation values);
-            # the canonicalised snapshot_dirty (all strings)
-            # would break it. _state_root_from_snapshot
-            # canonicalises internally, so the root matches.
-            if block_id > 0:
-                try:
-                    self.node._sealed_snapshot = {"height": block_id, "tip_hash": str(block["hash"]), "state_root": str(state_root), "snapshot": copy.deepcopy(_full_snap)}
-                except Exception:
-                    self.node._sealed_snapshot = None
-                try:
-                    snapshot_data = json.dumps(_full_snap, sort_keys=True) if _full_snap else "{}"
-                    if self.db.db_type == "sqlite":
-                        await self.db.execute_dml("INSERT OR REPLACE INTO state_snapshots (block_id,state_root,receipt_root,snapshot_data,created_at) VALUES (?,?,?,?,?)", block_id, state_root, "0x" + "00" * 32, snapshot_data, int(time.time()))
-                    else:
-                        await self.db.execute_dml("INSERT INTO state_snapshots (block_id,state_root,receipt_root,snapshot_data,created_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (block_id) DO UPDATE SET state_root=$2,snapshot_data=$4", block_id, state_root, "0x" + "00" * 32, snapshot_data, int(time.time()))
-                    # R21: keep only the tip's snapshot — older
-                    # ones are never served (a fresh node wants
-                    # the tip) and never read (the restore takes
-                    # the latest). This bounds the table to one row.
-                    if self.db.db_type == "sqlite":
-                        await self.db.execute_dml("DELETE FROM state_snapshots WHERE block_id < ?", block_id)
-                    else:
-                        await self.db.execute_dml("DELETE FROM state_snapshots WHERE block_id < $1", block_id)
-                    logger.info(f"[PoSW] State snapshot saved at block {block_id}")
-                except Exception as e:
-                    logger.warning(f"[PoSW] Failed to save snapshot at block {block_id}: {e}")
-
-            await self.node.p2p.broadcast_block(block)
-            # (attempt5 S10: node1's h14 never reached node2 for 41s and
-            for _d in (3.0, 9.0):
-                self.node.p2p._track_task(asyncio.create_task(
-                    self.node.p2p.rebroadcast_block_later(block, _d)))
-            self.node.health_checker.record_block(block_id)
-            return True
+            # R48-FIX4-LATE-1: the tamper check, self-verify, Stage 2
+            # re-stage and seal now live in _seal_signed_block, shared
+            # by the live path (below) and the late-signature path (top
+            # of produce_block), so a late signature goes through the
+            # exact same checks as a live one.
+            return await self._seal_signed_block(
+                block_id, prev_hash, winner_miner_id, maze_attestation,
+                _stamped_ts, computed_shrink_factor, _seal_wallet,
+                _seal_pre_bal, _lottery_draw, unsigned_block, staged,
+                signed_block, block_hash)
 
     @staticmethod
     def _select_weighted_winner(seed: bytes, eligible: list) -> Tuple[Optional[str], int, dict]:
@@ -13083,7 +14236,10 @@ class PoSWConsensus:
         if self._lock_for(mid).locked():
             _r35_n = self._ghost_step_lock_skips.get(mid, 0) + 1
             self._ghost_step_lock_skips[mid] = _r35_n
-            logger.info(f"[R35] ghost step skipped: lock held for {mid[:16]} (skips={_r35_n})")
+            # R50 (noise-3): routine deferred step, not an operator
+            # event -- DEBUG. The outcome is still reported once by the
+            # "ghost step applied ... after N lock skip(s)" INFO line.
+            logger.debug(f"[R35] ghost step skipped: lock held for {mid[:16]} (skips={_r35_n})")
             return False
         ghost_moved = False
         ghost_caught = False
@@ -13235,11 +14391,10 @@ class PoSWConsensus:
         is untouched and the next move re-triggers the step."""
         try:
             loop = asyncio.get_event_loop()
-            maze_arr = await loop.run_in_executor(
-                self._move_executor,
-                self._generate_deterministic_maze,
+            # WSREG-FIX-1: pool-first (see site 1).
+            maze_arr = await self._ensure_maze_cached(
                 base["seed"], base_size, int(base["walldensityppm"]),
-                int(base["turbulenceppm"]), self.node.height)
+                int(base["turbulenceppm"]))
             async with self._lock_for(mid):
                 _fresh = await self.maze_repo.get_for_miner(miner_id, mid)
             if _fresh is None:
@@ -13264,12 +14419,37 @@ class PoSWConsensus:
     async def _shrink_and_ghost_chase(self, block_id: int):
         """Shrink and ghost chase OUTSIDE blockexecutionlock.
         Uses run_in_executor for CPU-heavy maze generation so the event
-        loop stays free for WS move handlers."""
+        loop stays free for WS move handlers.
+        R48 (F2): bounded per tick - at most _R48_GHOST_TICK_MAX_MAZES
+        mazes, round-robin from _r48_ghost_tick_cursor, so the tick's
+        loop cost cannot grow with the eligible-maze count (live log:
+        1-3 s early, 8-16 s later as state grew). Each stepped maze
+        costs one BFS (~30 ms worst at size 26) plus two synchronous
+        sqlite roundtrips under the global _sqlite_lock (a re-read and
+        an upsert with commit), so unbounded mazes meant unbounded
+        loop time - and the wall time was further inflated by the
+        loop starvation the R48 pool fix removes. A maze skipped by
+        the bound keeps its movenonce gate and is stepped on a later
+        tick: deferred, never lost - the same semantics as the R35
+        lock-held skip, including coalescing one step for two moves
+        if the miner moved again meanwhile. Ghost positions, catch
+        timing by at most a tick, and every rule are unchanged.
+        (Note: _apply_shrink has no callers - this tick does ghost
+        chase only; no shrink runs here.)"""
         loop = asyncio.get_event_loop()
         all_mazes = [
             mz for mz in await self.maze_repo.get_eligible(block_id)
             if mz.get("minerid") in self.node.miner_websockets
         ]
+        if len(all_mazes) > _R48_GHOST_TICK_MAX_MAZES:
+            _r48_start = getattr(self, "_r48_ghost_tick_cursor", 0) % len(all_mazes)
+            _r48_window = all_mazes[_r48_start:_r48_start + _R48_GHOST_TICK_MAX_MAZES]
+            if len(_r48_window) < _R48_GHOST_TICK_MAX_MAZES:
+                _r48_window = _r48_window + all_mazes[:_R48_GHOST_TICK_MAX_MAZES - len(_r48_window)]
+            self._r48_ghost_tick_cursor = (_r48_start + len(_r48_window)) % len(all_mazes)
+            all_mazes = _r48_window
+        else:
+            self._r48_ghost_tick_cursor = 0
         for mz in all_mazes:
             mid = mz["maze_id"]
             sz = int(mz["size"])
@@ -13323,17 +14503,15 @@ class PoSWConsensus:
                         if _r34_key not in self._maze_cache:
                             self._schedule_ghost_step(mid, mz["minerid"], dict(mz), sz, _cur_nonce)
                             continue
-                        _r34_hit = _r34_key in self._maze_cache
-                        _r34_t0 = time.monotonic()
-                        maze_arr = await loop.run_in_executor(
-                            self._move_executor,
-                            self._generate_deterministic_maze,
-                            mz["seed"], sz, int(mz["walldensityppm"]),
-                            int(mz["turbulenceppm"]), self.node.height
-                        )
-                        _r34_dt = time.monotonic() - _r34_t0
-                        if _r34_dt > 1.0:
-                            logger.info(f"[R34] ghost-step gen size={sz} hit={_r34_hit} took {_r34_dt:.1f}s")
+                        # R43: the key is cached here (a miss was
+                        # backgrounded above), so read it directly -
+                        # never queue a ghost step behind the
+                        # executor. If it was evicted in between,
+                        # background it like a miss.
+                        maze_arr = self._maze_cache.get(_r34_key)
+                        if maze_arr is None:
+                            self._schedule_ghost_step(mid, mz["minerid"], dict(mz), sz, _cur_nonce)
+                            continue
                         # R35 (N1): consume the movenonce gate only
                         # when the step was actually applied.
                         # _ghost_step_apply returns False when it
@@ -13361,9 +14539,30 @@ class PoSWConsensus:
         except Exception:
             pass
 
+    async def _r50_loop_watchdog(self):
+        """R50 staging-delay instrumentation: event-loop stall
+        watchdog. Sleeps 1 s at a time; if a sleep overshoots by
+        >5 s the loop was blocked (sync CPU) or starved, and the
+        stall window is logged with its length. Cheap: one
+        monotonic() read per second, one log line per stall.
+        Read-only: never touches consensus state. Exits when the
+        node shuts down."""
+        _r50_last = time.monotonic()
+        while not self.node._shutdown_flag:
+            await asyncio.sleep(1.0)
+            _r50_now = time.monotonic()
+            _r50_gap = _r50_now - _r50_last
+            _r50_last = _r50_now
+            if _r50_gap > 6.0:
+                logger.warning(f"[R50-LOOP-WATCHDOG] event loop stalled {_r50_gap:.1f}s (1s sleep took {_r50_gap:.1f}s)")
+
     async def production_loop(self):
         last_height_broadcast = 0
         _drift_warned = False
+        # R48 (F1): warm the maze pool once, in the background, so the
+        # first real generation hits warm workers (see _warm_maze_pool).
+        asyncio.create_task(self._warm_maze_pool())
+        asyncio.create_task(self._r50_loop_watchdog())
         while not self.node._shutdown_flag:
             try:
                 if not self.node._producing_enabled:
@@ -13951,18 +15150,30 @@ async def perform_handshake(reader: asyncio.StreamReader, writer: asyncio.Stream
         except Exception as e:
             logger.error(f"[P2P] Failed to write {GENESIS_FILE}: {e}")
             return None
+        _prev_genesis_hash = _node_genesis_hash
+        _prev_genesis_data = _node_genesis_data
+        _prev_fork_id = FORK_ID
         _node_genesis_hash = gh
         _node_genesis_data = remote_genesis_body
         FORK_ID = int(gh[:8], 16) ^ int(gh[8:16], 16)
         logger.info(f"[P2P] Learned genesis from {addr_str}: hash={gh[:16]}...")
         # E4/E5: load SVF public parameters from the learned genesis (no-op
         # when already loaded from a key file). A malformed svf_public
-        # exits 1 naming the field.
+        # rejects this peer -- it must never exit the node, and the
+        # just-written genesis file must not survive to brick the
+        # next start (R50-F1: peer-supplied bad G1 point).
         try:
             _svf_load_from_genesis(remote_genesis_body.get("svf_public"))
         except SVFKeyError as _e:
             logger.error(f"[SVF] {_e}; refusing to learn genesis from {addr_str}")
-            sys.exit(1)
+            _node_genesis_hash = _prev_genesis_hash
+            _node_genesis_data = _prev_genesis_data
+            FORK_ID = _prev_fork_id
+            try:
+                os.remove(GENESIS_FILE)
+            except OSError:
+                pass
+            return None
     else:
         logger.warning(f"[P2P] Peer handshake rejected: both genesis empty")
         return None
@@ -14220,6 +15431,9 @@ class P2PNode:
             MSG_NEW_BLOCK: (100, 60),
             MSG_NEW_TX: (200, 60),
             MSG_NEW_MOVE: (1200, 60),
+            MSG_MAZE_REG: (30, 60),
+            MSG_SIGN_REQ: (30, 60),
+            MSG_SIGN_RESP: (30, 60),
         }
         self.peer_message_counts: Dict[str, Dict[int, List[float]]] = {}
 
@@ -14320,10 +15534,15 @@ class P2PNode:
         # tunnel_state.json state file (hosts["8080"] /
         # hostnames["8080"]; munex_tunnel.json is a fallback for
         # existing setups). Empty = not a tunnel node: no periodic
-        # re-register happens. Read once at startup; a tunnel started
-        # later is picked up on restart (the tunnel watcher also
-        # re-registers on its own).
+        # re-register happens. R46: the host is re-resolved from
+        # the state file on every re-register attempt (see
+        # _maybe_reregister_tunnel), because a quick tunnel gets a
+        # NEW random hostname on every restart and tunnel-watch
+        # rewrites the file when it remakes a dead link; caching
+        # it once at startup meant the node re-registered a stale
+        # (dead) link forever and never appeared on the registry.
         self._tunnel_host = self._resolve_tunnel_host(p2p_cfg)
+        self._tunnel_p2p_cfg = p2p_cfg
         self._tunnel_last_register = 0.0
         self.fallback_nodes = list(p2p_cfg.get('fallback_nodes', []))
         self.dht_port = int(p2p_cfg.get('dht_port', DHT_PORT))
@@ -14560,6 +15779,11 @@ class P2PNode:
         logger.info(f"[P2P] New encrypted peer: {peer.address} (node {peer.node_id[:16]})")
         self._track_task(asyncio.create_task(self._send_message(peer, MSG_GET_STATUS, b'{}')))
         self.tip_push(peer)
+        # R50-LOTTERY-1: push local registrations to the new peer.
+        try:
+            await self.node._r50_send_regs_to_peer(peer)
+        except Exception:
+            pass
         self._track_task(asyncio.create_task(self._peer_loop(peer)))
 
     async def _peer_loop(self, peer: EncryptedPeer):
@@ -14644,8 +15868,24 @@ class P2PNode:
         # threshold), or the sync loop sees best==local and
         # never starts syncing.
         if claimed > self.node.height + 100:
-            return self.node.height + 101
-        return max(0, claimed)
+            claimed = self.node.height + 101
+        else:
+            claimed = max(0, claimed)
+        # R50 (fork-seal): remember the highest peer height ever seen,
+        # with a timestamp. The live peers dict forgets a tip the
+        # moment its peer drops (timeout / disconnect), and the seal
+        # gate reads only that dict -- B knew 300, forgot it on the
+        # 07:46:20 timeout, and sealed forks 291-299. The mark is the
+        # CLAMPED value (never above local+101, same bound as the
+        # live view), so a lying peer cannot push it any further.
+        try:
+            _hw = int(getattr(self.node, "_peer_high_water", 0) or 0)
+            if claimed > _hw:
+                self.node._peer_high_water = claimed
+                self.node._peer_high_water_ts = time.time()
+        except Exception:
+            pass
+        return claimed
 
     async def _process_message_safe(self, peer: EncryptedPeer, msg_type: int, data: bytes):
         """R31 (F10): guard for a dispatched _process_message
@@ -15068,6 +16308,23 @@ class P2PNode:
                     g_snap = req.get("row")
                     if g_miner and g_dir and g_sig and getattr(self.node, "consensus", None):
                         g_applied = False
+                        # R50-LOTTERY-1: whether this maze is hosted
+                        # elsewhere (its miner row's node_id is
+                        # another node). Foreign mazes skip the
+                        # snapshot merge below and keep their
+                        # replayed catch records (H11c).
+                        _is_foreign = False
+                        try:
+                            _fmrow = await self.node.miner_repo.get(g_miner) if g_miner else None
+                            _is_foreign = bool(
+                                _fmrow and str(_fmrow.get("node_id") or "")
+                                not in ("", self.node.node_id))
+                        except Exception:
+                            _is_foreign = False
+                        # R50 (noise-2): snapshot-miss note for the merged
+                        # skip line below; "" when the snapshot applied or
+                        # was never attempted.
+                        _g_snap_note = ""
                         if g_snap and req.get("move_nonce") is not None:
                             g_local = await self.node.maze_repo.get_by_maze_id(g_maze)
                             g_mrow = await self.node.miner_repo.get(g_miner) if g_miner else None
@@ -15081,10 +16338,35 @@ class P2PNode:
                                     _g_der = "PC_" + hashlib.sha256(
                                         f"{pubkey_to_address(str(req['pub']))}_mcx_miner".encode()
                                     ).hexdigest()[:32].upper()
-                                    if _g_der == g_miner:
+                                    # R50-LOTTERY-1: register_miner
+                                    # accepts a suffixed id (a second
+                                    # miner on the same wallet); the
+                                    # gossip check must too, or a
+                                    # suffixed miner's moves are
+                                    # dropped here and its maze never
+                                    # grows on peers.
+                                    if _g_der == g_miner or str(g_miner).startswith(_g_der + "_"):
                                         g_pub = str(req["pub"])
                                 except Exception:
                                     g_pub = None
+                            # R51-F2: the snapshot merge now applies
+                            # to foreign mazes too. The replay below
+                            # verifies against this node's own stale
+                            # row (growthcount / movenonce), so a
+                            # receiver that missed even one move can
+                            # never verify any later foreign move
+                            # ("Invalid signature", ~3,100 on the
+                            # flood seed) and its row can never
+                            # advance -- the catch-22 that stalled
+                            # the chain at height 122. The merge
+                            # verifies against the gossip's OWN
+                            # move_nonce / growthcount (the values
+                            # the miner signed, wallet key) and the
+                            # movenonce guard blocks rollbacks, so
+                            # it resyncs the row; the catch record
+                            # still reaches the pending list via the
+                            # attached `catch` below and via replays
+                            # once the row is current.
                             if g_local and g_pub:
                                 g_auth = self.node.consensus._move_auth_bytes(
                                     g_miner, g_local.get("maze_id") or g_miner,
@@ -15122,13 +16404,36 @@ class P2PNode:
                                 else:
                                     logger.debug(f"[P2P] move-gossip signature invalid for {str(g_miner)[:16]}")
                             else:
-                                logger.debug(f"[P2P] move-gossip snapshot missing local row or pub binding for {str(g_miner)[:16]}")
+                                # R50 (noise-2): no log here -- the
+                                # snapshot-miss only explains the skip
+                                # below, so it rides on that one line.
+                                _g_snap_note = ("snapshot: no local row" if not g_local else "snapshot: no pub binding")
                         if not g_applied:
                             before_n = len(self.node.consensus._pending_maze_updates)
                             g_ok, g_msg, _g_state = await self.node.consensus.process_move(
                                 g_miner, g_maze, g_dir, g_sig, None)
                             if g_ok:
-                                del self.node.consensus._pending_maze_updates[before_n:]
+                                if _is_foreign:
+                                    # R50-LOTTERY-1: a foreign catch
+                                    # replayed here is the producer's
+                                    # only proof of the maze's size --
+                                    # keep it in the pending list so
+                                    # it can be sealed as
+                                    # attestation_proof, and persist
+                                    # it (like process_move does for
+                                    # local catches) so a restart
+                                    # does not lose it.
+                                    try:
+                                        for _pu in list(self.node.consensus._pending_maze_updates[before_n:]):
+                                            if isinstance(_pu, dict) and _pu.get("caught_at_nonce") is not None:
+                                                await self.node.db.execute_dml(
+                                                    "INSERT OR REPLACE INTO pending_maze_updates (block_id,minerid,update_json) VALUES (?,?,?)",
+                                                    self.node.height + 1, g_miner,
+                                                    json.dumps(_pu, default=str))
+                                    except Exception:
+                                        pass
+                                else:
+                                    del self.node.consensus._pending_maze_updates[before_n:]
                                 try:
                                     g_row = await self.node.maze_repo.get_by_maze_id(g_maze)
                                     if g_row and int(req.get("height", 0) or 0) > int(g_row.get("lastactiveheight", -1000000) or -1000000):
@@ -15137,9 +16442,47 @@ class P2PNode:
                                 except Exception:
                                     pass
                             else:
-                                logger.debug(f"[P2P] move-gossip skipped for {str(g_miner)[:16]}: {g_msg}")
+                                _g_suffix = f" ({_g_snap_note})" if _g_snap_note else ""
+                                logger.debug(f"[P2P] move-gossip skipped for {str(g_miner)[:16]}: {g_msg}{_g_suffix}")
+                            # R50-LOTTERY-1: an attached catch record
+                            # (from the host's pending list) proves
+                            # the maze's current size when this node
+                            # missed the catching move. Accepted only
+                            # from the maze's known host peer, and
+                            # only after Check-A validation; a no-op
+                            # when the replay above already produced
+                            # the same catch.
+                            try:
+                                _catt = req.get("catch") if isinstance(req, dict) else None
+                                if isinstance(_catt, dict) and _is_foreign:
+                                    _finfo = self.node._r50_foreign_miners.get(g_miner) or {}
+                                    if _finfo.get("host_node_id") and peer.node_id == _finfo.get("host_node_id"):
+                                        await self.node.consensus._r50_apply_catch_record(_catt, g_miner)
+                            except Exception:
+                                pass
                 except Exception as e:
                     logger.debug(f"[P2P] MSG_NEW_MOVE apply error: {e}")
+            elif msg_type == MSG_MAZE_REG:
+                try:
+                    _r50_reg = json.loads(data.decode())
+                    if isinstance(_r50_reg, dict):
+                        await self.node._r50_handle_maze_reg(peer, _r50_reg)
+                except Exception as e:
+                    logger.debug(f"[P2P] MSG_MAZE_REG apply error: {e}")
+            elif msg_type == MSG_SIGN_REQ:
+                try:
+                    _r50_req = json.loads(data.decode())
+                    if isinstance(_r50_req, dict):
+                        await self.node._r50_handle_sign_req(peer, _r50_req)
+                except Exception as e:
+                    logger.debug(f"[P2P] MSG_SIGN_REQ apply error: {e}")
+            elif msg_type == MSG_SIGN_RESP:
+                try:
+                    _r50_resp = json.loads(data.decode())
+                    if isinstance(_r50_resp, dict):
+                        await self.node._r50_handle_sign_resp(peer, _r50_resp)
+                except Exception as e:
+                    logger.debug(f"[P2P] MSG_SIGN_RESP apply error: {e}")
             else:
                 logger.warning(f"[P2P] Unknown message type: {msg_type}")
         except Exception as e:
@@ -15153,7 +16496,8 @@ class P2PNode:
         # direct reply — it must not starve behind block
         # traffic (a queued snapshot once sat unsent past
         # the requester's 30 s timeout).
-        if msg_type in (MSG_BLOCKS, MSG_NEW_BLOCK, MSG_CHECKPOINT, MSG_GET_CHECKPOINT, MSG_SNAPSHOT):
+        if msg_type in (MSG_BLOCKS, MSG_NEW_BLOCK, MSG_CHECKPOINT, MSG_GET_CHECKPOINT, MSG_SNAPSHOT,
+                      MSG_MAZE_REG, MSG_SIGN_REQ, MSG_SIGN_RESP):
             return 0
         if msg_type in (MSG_PING, MSG_PONG, MSG_STATUS, MSG_GET_STATUS, MSG_GET_SNAPSHOT):
             return 1
@@ -15865,6 +17209,11 @@ class P2PNode:
                 self._dial_note_result(addr, True)
             self._track_task(asyncio.create_task(self._send_message(peer, MSG_GET_STATUS, b'{}')))
             self.tip_push(peer)
+            # R50-LOTTERY-1: push local registrations to the new peer.
+            try:
+                await self.node._r50_send_regs_to_peer(peer)
+            except Exception:
+                pass
             self._track_task(asyncio.create_task(self._peer_loop(peer)))
             logger.info(f"[P2P] Connected to peer: {peer.address} (node {peer.node_id[:16]})")
         except Exception as e:
@@ -16032,6 +17381,11 @@ class P2PNode:
             self._dial_note_result(peer.p2p_ws, True)
         self._track_task(asyncio.create_task(self._send_message(peer, MSG_GET_STATUS, b'{}')))
         self.tip_push(peer)
+        # R50-LOTTERY-1: push local registrations to the new peer.
+        try:
+            await self.node._r50_send_regs_to_peer(peer)
+        except Exception:
+            pass
         self._track_task(asyncio.create_task(self._peer_loop(peer)))
         return True
 
@@ -16183,9 +17537,24 @@ class P2PNode:
         """Re-register this node's own tunnel link (with current height)
         at most once per registry_interval, so the registry's served
         height stays fresh. No-op when this node has no tunnel host.
-        Lightweight: one blocking POST in an executor per interval."""
+        Lightweight: one blocking POST in an executor per interval.
+        R46: re-resolve the host from tunnel_state.json on every
+        attempt (same sources as startup). A remade quick tunnel
+        has a new hostname; re-reading here picks it up, and a
+        file created after startup is picked up too."""
+        try:
+            _fresh = self._resolve_tunnel_host(getattr(self, "_tunnel_p2p_cfg", {}) or {})
+        except Exception:
+            _fresh = ""
+        if _fresh and _fresh != getattr(self, "_tunnel_host", ""):
+            logger.info(f"[TUNNEL] tunnel host is now {_fresh} (re-read tunnel_state.json)")
+            self._tunnel_host = _fresh
         host = getattr(self, "_tunnel_host", "")
         if not host:
+            _now = time.time()
+            if _now - float(getattr(self, "_tunnel_no_host_logged_at", 0.0)) > 3600:
+                self._tunnel_no_host_logged_at = _now
+                logger.warning("[TUNNEL] no tunnel host found (tunnel_state.json missing or no 8080 host) - this node will not appear on the registry until its tunnel link is set")
             return
         now = time.time()
         if now - float(getattr(self, "_tunnel_last_register", 0.0)) < self.registry_interval:
@@ -16484,6 +17853,16 @@ class P2PNode:
                     await self._send_message(peer, MSG_PING, ping_payload)
                 except Exception:
                     pass
+            # R50-LOTTERY-1: re-gossip local registrations every
+            # 4th beat (120 s) so late joiners, restarts, and
+            # snapshot-sync wipes rebuild the foreign-miner map.
+            _hb_beat = getattr(self, "_r50_hb_beat", 0) + 1
+            self._r50_hb_beat = _hb_beat
+            if _hb_beat % 4 == 0:
+                try:
+                    await self.node._r50_broadcast_local_regs()
+                except Exception:
+                    pass
 
     async def _request_snapshot(self, peer: EncryptedPeer, timeout: float = SNAPSHOT_REQUEST_TIMEOUT) -> Optional[Dict]:
         """R20: ask one peer for a state snapshot at its tip.
@@ -16561,6 +17940,24 @@ class P2PNode:
         for (bid, hsh), count in votes.items():
             if count * 2 > total:
                 return {"block_id": bid, "hash": hsh}
+        # R50-QUORUM-HIGHEST-1: no strict majority. On a live chain
+        # followers always lag the sealer, so two live peers at
+        # different heights can never agree exactly and the rule above
+        # rejects every snapshot forever (flood run 2: 12 rejections,
+        # votes 1-1 every time) -- although a single answering peer is
+        # trusted with a warning just above. When exactly one answering
+        # peer is strictly ahead of all others, use its tip as the
+        # quorum tip: the downstream checks in
+        # _verify_snapshot_response (quorum behind snapshot / equal-
+        # height hash mismatch / >100 stale) still apply unchanged, and
+        # the snapshot tip itself is still fully verified afterwards.
+        # A tie at the top (two different hashes at the same maximum
+        # height -- a genuine tip fork) still returns None.
+        _max_bid = max(bid for (bid, _h) in votes)
+        _top = [(bid, hsh) for (bid, hsh) in votes if bid == _max_bid]
+        if len(_top) == 1:
+            logger.warning(f"[Sync] Tip cross-check: no majority among {total} answering peers (votes={votes}) — using highest tip {_max_bid} with a warning")
+            return {"block_id": _top[0][0], "hash": _top[0][1]}
         logger.warning(f"[Sync] Tip cross-check: no majority among {total} answering peers (votes={votes})")
         return None
 
@@ -17138,9 +18535,18 @@ class P2PNode:
         run under it, R35 N3 / R31 F10). The sync loop uses this
         to tell work from staleness: no height progress while the
         lock is held is an import still verifying, not a stuck
-        sync. False when the lock is free or absent."""
+        sync. False when the lock is free or absent.
+        R49 (fix 8): also True while an import is awaiting its
+        mazes BEFORE the lock (_r49_prewarm_in_flight) -- the maze
+        wait moved out from under the lock, but it is the same
+        healthy work, so the sync patience deferral (cap
+        _R37_SYNC_IMPORT_DEFER_CAP_S) still applies to it and the
+        snapshot fallback still fires past the cap, exactly as for
+        a lock-held verify."""
         _lock = getattr(self.node, "_import_lock", None)
-        return _lock is not None and _lock.locked()
+        if _lock is not None and _lock.locked():
+            return True
+        return int(getattr(self.node, "_r49_prewarm_in_flight", 0) or 0) > 0
 
     async def _sync_loop(self):
         while not self._discovery_stop.is_set():
@@ -17219,7 +18625,7 @@ class P2PNode:
                         _r37_deferred += _r37_dt
                         if not _r37_defer_logged:
                             _r37_defer_logged = True
-                            logger.info(f"[R37] sync patience: import in flight for [{start},{end}) (holder={getattr(self.node, '_import_lock_holder', None)}) - lock-held time does not count toward the snapshot budget (cap {_R37_SYNC_IMPORT_DEFER_CAP_S:.0f}s)")
+                            logger.info(f"[R37] sync patience: import in flight for [{start},{end}) (holder={getattr(self.node, '_import_lock_holder', None) or getattr(self.node, '_r49_prewarm_holder', None)}) - lock-held time does not count toward the snapshot budget (cap {_R37_SYNC_IMPORT_DEFER_CAP_S:.0f}s)")
                     else:
                         waited += 0.25
                 if _r37_deferred >= _R37_SYNC_IMPORT_DEFER_CAP_S:
@@ -17264,7 +18670,7 @@ class P2PNode:
                                 _r37_deferred += _r37_dt
                                 if not _r37_defer_logged:
                                     _r37_defer_logged = True
-                                    logger.info(f"[R37] sync patience: import in flight for [{start},{end}) (holder={getattr(self.node, '_import_lock_holder', None)}) - lock-held time does not count toward the snapshot budget (cap {_R37_SYNC_IMPORT_DEFER_CAP_S:.0f}s)")
+                                    logger.info(f"[R37] sync patience: import in flight for [{start},{end}) (holder={getattr(self.node, '_import_lock_holder', None) or getattr(self.node, '_r49_prewarm_holder', None)}) - lock-held time does not count toward the snapshot budget (cap {_R37_SYNC_IMPORT_DEFER_CAP_S:.0f}s)")
                             else:
                                 _cw += 0.25
                                 _rw_waited += 0.25
@@ -17284,7 +18690,7 @@ class P2PNode:
                     # guard only fires while the deferral is below its
                     # cap; past the cap the snapshot proceeds.
                     if self._r37_import_in_flight() and _r37_deferred < _R37_SYNC_IMPORT_DEFER_CAP_S:
-                        logger.info(f"[R37] sync patience: import in flight for [{start},{end}) (holder={getattr(self.node, '_import_lock_holder', None)}) after rewind - deferring snapshot to next sync cycle")
+                        logger.info(f"[R37] sync patience: import in flight for [{start},{end}) (holder={getattr(self.node, '_import_lock_holder', None) or getattr(self.node, '_r49_prewarm_holder', None)}) after rewind - deferring snapshot to next sync cycle")
                         break
                     if await self._try_snapshot_sync(best_peer, peer_list):
                         self._stuck_cycles = 0
@@ -17482,6 +18888,17 @@ class MicroCoreNode:
         # R35 (N3): which import is holding _import_lock, for the
         # >2 s wait warning (see _acquire_import_lock). None when free.
         self._import_lock_holder = None
+        # R50 (noise-1): dedup state for the per-block IMPORT skip lines
+        # in _import_blocks_inner. {(block_id, reason): [window_start
+        # (monotonic), suppressed_count]}. Pruned in _log_import_skip.
+        self._import_skip_dedup = {}
+        # R49 (fix 8): imports awaiting their mazes BEFORE the lock
+        # (see _r49_prewarm_before_import). Count, not a bool: two
+        # concurrent imports can pre-warm at once. Read by
+        # P2PNode._r37_import_in_flight so the sync patience logic
+        # treats the pre-lock wait as import in flight.
+        self._r49_prewarm_in_flight = 0
+        self._r49_prewarm_holder = None
         self.ws_sessions = {}
 
         self.vm_manager = None
@@ -17493,7 +18910,27 @@ class MicroCoreNode:
 
         self.miner_websockets: Dict[str, Any] = {}
         self._miner_maze_sent = set()
+        # R44: miners whose registration is in flight (miner_id ->
+        # (monotonic start, ws)). cleanup_miners must not
+        # deactivate one mid-registration: its last_ping is frozen
+        # at register time while maze generation runs.
+        self._registering_miners = {}
         self._block_sign_futures: Dict[str, asyncio.Future] = {}
+        # R48-FIX4-LATE-1: staged blocks awaiting a possibly-late
+        # signature (block_id -> seal context) and validated late
+        # signatures (block_id -> signed block). See produce_block.
+        self._late_sign_hold: Dict[int, dict] = {}
+        self._late_signed_blocks: Dict[int, dict] = {}
+        # R50-LOTTERY-1: foreign miners (miner_id -> {"maze_id",
+        # "host_node_id"}) learned via MSG_MAZE_REG, and relay-late
+        # holds for signing requests forwarded to a winner's host
+        # ((miner_id, block_id) -> {"peer_address", "until"}).
+        self._r50_foreign_miners: Dict[str, dict] = {}
+        self._r50_relay_late: Dict[tuple, dict] = {}
+        # R50-LOTTERY-1: REGs already seen (dedup for the
+        # forward-once rule), keyed by (miner_id, movenonce,
+        # growthcount, host_node_id); capped, FIFO.
+        self._r50_seen_regs = {}
 
         self._setup_wallet()
         self.node_id = self.wallet
@@ -17665,6 +19102,27 @@ class MicroCoreNode:
         miners = await self.miner_repo.get_active()
         for m in miners:
             self.miners[m['miner_id']] = m
+
+        # R50-LOTTERY-1: rebuild the foreign-miner map from
+        # persisted registrations: any miner row whose node_id
+        # is set and is not this node is a foreign miner whose
+        # host was learned by MSG_MAZE_REG. (Foreign rows are
+        # created with active=0, so get_active() above does not
+        # load them; the map is rebuilt from a direct query.)
+        try:
+            for _fm in (await self.db.fetch(
+                    "SELECT miner_id, node_id, block_signing_pub FROM miners "
+                    "WHERE node_id != '' AND node_id != ?", self.node_id) or []):
+                if not isinstance(_fm, dict):
+                    continue
+                _fid = str(_fm.get("miner_id") or "")
+                _fnode = str(_fm.get("node_id") or "")
+                _fmaze = str(_fm.get("block_signing_pub") or "")
+                if _fid and _fnode and _fnode != self.node_id and _fmaze:
+                    self._r50_foreign_miners[_fid] = {
+                        "maze_id": _fmaze, "host_node_id": _fnode}
+        except Exception:
+            pass
 
         total_minted = await self.network_state_repo.get("total_minted")
         if total_minted:
@@ -18067,6 +19525,9 @@ class MicroCoreNode:
 
         First available wins:
           1. this block's last maze_update for the maze;
+          1b. this block's attestation_proof (nonce-bearing catch
+              record for the maze, sealed by SEAL-ATTEST-PROOF-1
+              for the winner / R51-CAND-PROOF-1 for any candidate);
           2. the proven-update walk (_proven_update_size; in reorg mode
              the branch-scoped _proven_base ONLY, never the DB walk);
           3. the snapshot attestation map (_snap_att, mazeatt: entries).
@@ -18090,6 +19551,33 @@ class MicroCoreNode:
             _sz = _valid_maze_size(_lu_e.get("new_size"))
             if _sz is not None:
                 return int(_sz)
+        # F6 (R50) 1b: this block's own attestation_proof. The producer
+        # seals the winner's catch record for the attested size here
+        # (SEAL-ATTEST-PROOF-1), so a follower with no local history
+        # can still resolve the size. Same evidence class as this
+        # block's maze_updates (step 1): a catch record whose root,
+        # parent and +1 jump verify_block_proof replays below (the
+        # attestation_proof loop) -- the resolver trusts it only
+        # until that validation runs, exactly like step 1. Only
+        # nonce-bearing entries count: a nonce-less entry passes the
+        # proof loop without parent checks, so it must never satisfy
+        # the strict-size check. Entries for other mazes are ignored
+        # (verify rejects them outright). Placed BEFORE the walk:
+        # the walk returns an OLDER size (e.g. 11 from an old block
+        # while the proof proves 12), which would shadow the proof.
+        _ap = block.get("attestation_proof") or []
+        if isinstance(_ap, (list, tuple)):
+            for _pe in _ap:
+                if not isinstance(_pe, dict):
+                    continue
+                _pm = str(_pe.get("maze_id") or _pe.get("miner_id") or "")
+                if _pm != _mid and _pm.lower() != _mid.lower():
+                    continue
+                if _pe.get("caught_at_nonce") is None:
+                    continue
+                _sz = _valid_maze_size(_pe.get("new_size"))
+                if _sz is not None:
+                    return int(_sz)
         # 2. Proven-update history. In reorg mode the branch-scoped
         # _proven_base ONLY -- the DB walk must never run there (it
         # could prove from an orphaned branch). In normal mode the
@@ -19546,8 +21034,33 @@ class MicroCoreNode:
         if _prior_att:
             _pb = int(_prior_att.get("last_block", -1))
             if _pb >= block.get('id', 0):
-                logger.warning(f"[Verify] Block {block['id']} growth cap unverifiable (local attestation at {_pb} on competing chain) — rejected (ATTEST-CAP-STRICT)")
-                return False
+                # R50-CAP-SELF-1: the local row may attest THIS block
+                # itself. _load_state's R34 replay applies stored blocks
+                # through _append_block, which upserts the attestation
+                # row for every replayed block -- including a snapshot
+                # tip the snapshot apply stored but has not verified
+                # yet (the apply pre-warms first, and ensure_genesis
+                # replays in the meantime). The row then says
+                # last_block == this block's id with this block's own
+                # hash, and the check below rejects the tip as if it
+                # were on a competing chain; the apply rolls back, the
+                # blocks table is emptied while in-memory height stays
+                # put, and forward import can never refill it
+                # (below-tip skips + timestamp M=0.0 + unknown parent)
+                # -- the flood run-2 17-minute join stall. A row whose
+                # last_block_hash IS this block's hash at this block's
+                # id is not a competing chain: it is this block, already
+                # held. Skip the rejection only in exactly that case;
+                # a different hash at the same height, or any row ahead
+                # of this block, still rejects as before. Every other
+                # check in verify_block_proof (hash, signature,
+                # timestamp, R28 size, lottery, maze replay, SVF) still
+                # runs unchanged.
+                if _pb == int(block.get('id', 0)) and str(_prior_att.get("last_block_hash", "") or "") == str(block.get("hash", "") or ""):
+                    logger.info(f"[Verify] Block {block['id']} local attestation is this block itself (last_block={_pb}, hash match) — cap check passed (CAP-SELF-1)")
+                else:
+                    logger.warning(f"[Verify] Block {block['id']} growth cap unverifiable (local attestation at {_pb} on competing chain) — rejected (ATTEST-CAP-STRICT)")
+                    return False
         if att_size < MIN_MAZE_SIZE:
             logger.warning(f"[Verify] Block {block['id']} attestation size {att_size} below floor (must be >= {MIN_MAZE_SIZE})")
             return False
@@ -19796,17 +21309,49 @@ class MicroCoreNode:
                     return False
 
         # on (seed, size, density, turbulence) — never on block height —
+        # R51 (R28 every-candidate): attestation_proof may carry one
+        # catch record per sealed lottery candidate (seal side
+        # R51-CAND-PROOF-1), not just the winner's. Each entry must
+        # name a maze in this block's sealed lottery_draw and prove
+        # exactly that candidate's sealed size; anything else is
+        # rejected exactly as before. The winner's entry still proves
+        # the attested size (identical to the F6 rule -- the attested
+        # size equals the winner's candidate size by the check above,
+        # so both wordings agree). One entry per maze: a second entry
+        # for the same maze would make the resolver's first-match
+        # ambiguous. A nonce-less entry is rejected outright: it can
+        # never satisfy the resolver's nonce guard, so it is dead
+        # weight that no legitimate sealer emits (the seal side
+        # attaches nonce-bearing records only) -- this closes the
+        # nonce-less gap the F6 report left open in this loop. The
+        # per-entry maze-root + parent replay below is unchanged and
+        # runs for every entry, winner or candidate.
+        _r51_expected = {str(att_mid).lower(): int(att_size)}
+        for _r51_w, _r51_lr in _ld_pos:
+            _r51_expected[str(_r51_lr.get("maze_id", "") or "").lower()] = int(_r51_lr.get("size", 0))
+        _r51_seen_proof = set()
         for _pe in (block.get("attestation_proof") or []):
             if not isinstance(_pe, dict):
                 logger.warning(f"[Verify] Block {block['id']} attestation_proof entry is not a dict — rejected")
                 return False
             _pmid = str(_pe.get("maze_id") or _pe.get("miner_id") or "")
-            if _pmid != att_mid:
+            if _pmid.lower() not in _r51_expected:
                 logger.warning(f"[Verify] Block {block['id']} attestation_proof entry for a different maze — rejected")
                 return False
+            if _pmid.lower() in _r51_seen_proof:
+                logger.warning(f"[Verify] Block {block['id']} duplicate attestation_proof entry for {_pmid[:16]} — rejected")
+                return False
+            _r51_seen_proof.add(_pmid.lower())
+            if _pe.get("caught_at_nonce") is None:
+                logger.warning(f"[Verify] Block {block['id']} attestation_proof entry for {_pmid[:16]} has no catch nonce — rejected")
+                return False
             _psz = _valid_maze_size(_pe.get("new_size"))
-            if _psz is None or _psz != att_size:
-                logger.warning(f"[Verify] Block {block['id']} attestation_proof size {_pe.get('new_size')!r} != attested {att_size} — rejected")
+            _r51_exp = _r51_expected[_pmid.lower()]
+            if _psz is None or _psz != _r51_exp:
+                if _pmid.lower() == str(att_mid).lower():
+                    logger.warning(f"[Verify] Block {block['id']} attestation_proof size {_pe.get('new_size')!r} != attested {att_size} — rejected")
+                else:
+                    logger.warning(f"[Verify] Block {block['id']} attestation_proof size {_pe.get('new_size')!r} != candidate {_r51_exp} — rejected")
                 return False
             _pseed = _pe.get("seed", "")
             _pdens = _pe.get("new_density", 0)
@@ -20306,6 +21851,84 @@ class MicroCoreNode:
             except Exception as _re:
                 logger.warning(f"[Relay] Failed to relay verified block {(_blk or {}).get('id')}: {_re}")
 
+    async def _r49_prewarm_before_import(self, keys, what: str, _r49_stale_max_id=None):
+        """R49 (fix 8): await the mazes an import is about to verify
+        BEFORE acquiring _import_lock, so the maze wait never holds
+        the lock. Callers pass only the keys verify is actually
+        going to need next (import_blocks: the contiguous prefix;
+        receive_block: this block). R49 (fix 8b): callers also pass
+        _r49_stale_max_id, the highest block id in the awaited
+        prefix; the wait runs in slices and returns EARLY once
+        self.height has passed it (the batch went stale -- a
+        snapshot landed mid-pre-warm and already imported those
+        blocks). The shielded task is left running, so the pool
+        work is not lost or duplicated; only this waiter's wait
+        ends early, and the caller proceeds to the lock where its
+        inner import skips the already-present blocks cheaply.
+        The wait runs as a shielded
+        _prewarm_mazes task capped at _R48_POOL_WAIT_CAP_S (300 s,
+        the same cap verify itself uses under the lock in R48):
+        on cap expiry this logs and returns, the caller proceeds
+        to the lock, and verify waits under the lock exactly as in
+        R48 -- no worse than today. The task is left running in
+        _prewarm_tasks (single-flight with verify's own
+        _ensure_maze_cached), so the pool work is not lost or
+        duplicated. While waiting, _r49_prewarm_in_flight is > 0
+        so P2PNode._r37_import_in_flight reports import in flight
+        and the sync loop defers its snapshot exactly as for a
+        lock-held verify. Fail-open throughout: any error here
+        only logs, and the caller proceeds to the lock. No check
+        is skipped: verify still recomputes every root; the maze
+        bytes are identical either way (same pool worker, same
+        key); only the wait moves out from under the lock."""
+        _keys = [k for k in (keys or []) if k not in self.consensus._maze_cache]
+        if not _keys:
+            return
+        self._r49_prewarm_in_flight = int(getattr(self, "_r49_prewarm_in_flight", 0) or 0) + 1
+        self._r49_prewarm_holder = what
+        _t0 = time.monotonic()
+        try:
+            _task = asyncio.create_task(self.consensus._prewarm_mazes(_keys))
+            self.consensus._prewarm_tasks.add(_task)
+            _task.add_done_callback(self.consensus._prewarm_task_done)
+            try:
+                # R49 (fix 8b): await in slices and re-check staleness
+                # between them. Run 3: a [0..49] batch at height 0 ran
+                # a 121.4 s pre-warm although the snapshot completed
+                # 1 s later at height 71, and the sync loop deferred
+                # forward sync for the whole wait (R37 patience cap
+                # 300 s). A stale batch returns early here; the
+                # shielded task keeps running (single-flight safe).
+                _r49_deadline = time.monotonic() + _R48_POOL_WAIT_CAP_S
+                _r49_stale = False
+                while True:
+                    try:
+                        await asyncio.wait_for(asyncio.shield(_task), timeout=_R49_FIX8B_SLICE_S)
+                        break
+                    except asyncio.TimeoutError:
+                        if _r49_stale_max_id is not None:
+                            try:
+                                if int(self.height) > int(_r49_stale_max_id):
+                                    _r49_stale = True
+                                    break
+                            except Exception:
+                                pass
+                        if time.monotonic() >= _r49_deadline:
+                            raise
+                if _r49_stale:
+                    logger.info(f"[R49-FIX8] pre-lock pre-warm for {what} went stale (height {self.height} > max id {_r49_stale_max_id}) after {time.monotonic() - _t0:.1f}s - returning early; import will skip already-present blocks")
+                    return
+            except asyncio.TimeoutError:
+                logger.warning(f"[R49-FIX8] pre-lock pre-warm for {what} still not done after {_R48_POOL_WAIT_CAP_S:.0f}s ({len(_keys)} key(s)) - proceeding to the import lock; verify will wait under the lock as in R48")
+            except Exception as _e:
+                logger.warning(f"[R49-FIX8] pre-lock pre-warm for {what} failed ({_e}) - verify will generate as in R48")
+            logger.info(f"[R49-FIX8] pre-lock pre-warm for {what} took {time.monotonic() - _t0:.1f}s ({len(_keys)} key(s))")
+        finally:
+            _n = int(getattr(self, "_r49_prewarm_in_flight", 0) or 0) - 1
+            self._r49_prewarm_in_flight = max(0, _n)
+            if self._r49_prewarm_in_flight == 0:
+                self._r49_prewarm_holder = None
+
     async def _acquire_import_lock(self, what: str):
         """R35 (N3): acquire _import_lock, warning when the wait
         exceeds 2 s. Polls instead of wait_for: cancelling
@@ -20340,20 +21963,20 @@ class MicroCoreNode:
         # verify then hits the warm cache, and single-flight
         # (R34-1a) dedupes concurrent same-key generations.
         # _prewarm_mazes skips keys already cached.
-        # R37 (F1): the pre-warm below is started in the BACKGROUND
-        # and never awaited. R35 (N3) moved it out from under the
-        # import lock, but import_blocks still awaited it - and it
-        # awaited EVERY key of EVERY block in the batch (up to 50
-        # blocks). At maze sizes 17-21 one batch's pre-warm took
-        # 51-120 s, so B made zero forward progress while the sync
-        # loop's patience ran out and it snapshotted (R36 Forward
-        # (b)). The import now proceeds straight to the lock and
-        # verify; verify awaits the pool single-flight for a cold
-        # key (_ensure_maze_cached, R37 F3) and generates in-process
-        # only if the pool did not fill the cache. The background
-        # pre-warm - single-flight since R37 - usually has the maze
-        # warm by the time verify needs it. No check
-        # is skipped: verify still recomputes every root.
+        # R37 (F1): awaiting EVERY key of EVERY block in the batch
+        # (up to 50 blocks) parked the whole import behind a batch
+        # of mazes at sizes 17-21 (51-120 s, R36 Forward (b)), so
+        # the pre-warm below was started in the BACKGROUND and never
+        # awaited -- and verify then waited for a cold key UNDER the
+        # import lock (_ensure_maze_cached, R37 F3), which is the
+        # R48 F1 stall (verify block 284 took 185.3 s under the
+        # lock). R49 (fix 8) splits the difference: the keys of the
+        # contiguous prefix starting at the local tip -- the blocks
+        # _import_blocks_inner will actually verify, in order -- are
+        # AWAITED before the lock (_r49_prewarm_before_import), so
+        # verify hits the warm cache; the remaining batch keys keep
+        # the R37 background pre-warm. No check is skipped: verify
+        # still recomputes every root.
         try:
             _keys = set()
             for _b in (blocks_data or []):
@@ -20374,8 +21997,40 @@ class MicroCoreNode:
                             _keys |= self.consensus._maze_keys_for_block(_b)
                     except Exception:
                         pass
-            if _keys:
-                self.consensus._prewarm_background(_keys)
+            _r49_what_ids = [int(_b.get("id", -1)) for _b in (blocks_data or []) if isinstance(_b, dict)]
+            # R49 (fix 8): await the contiguous-prefix keys
+            # BEFORE the import lock (see
+            # _r49_prewarm_before_import). The prefix starts at
+            # self.height: id == height is the immediate next
+            # block, which the R37 `id > self.height` filter
+            # above EXCLUDES from _keys -- so the await set is
+            # computed from the prefix itself, not intersected
+            # with _keys, and this runs even when _keys is empty
+            # (a batch holding ONLY the next block has _keys
+            # empty). A gapped batch has an empty prefix and
+            # awaits nothing (its blocks are skipped by the inner
+            # import anyway). Reorg-candidate keys (below-tip
+            # fork blocks) stay background-only: their fork point
+            # is only known after DB lookups inside the inner
+            # import (see the patch header).
+            _r49_by_id = {}
+            for _b in (blocks_data or []):
+                if isinstance(_b, dict):
+                    _r49_by_id.setdefault(int(_b.get("id", -1)), []).append(_b)
+            _r49_await = set()
+            _r49_h = int(self.height)
+            while _r49_h in _r49_by_id:
+                for _b in _r49_by_id[_r49_h]:
+                    _r49_await |= self.consensus._maze_keys_for_block(_b)
+                _r49_h += 1
+            if _r49_await:
+                # R49 (fix 8b): the prefix max id bounds the wait --
+                # _r49_h has already advanced past the last prefix id
+                # by the time the loop above exits, so _r49_h - 1 is
+                # the highest awaited block id.
+                await self._r49_prewarm_before_import(_r49_await, f"import_blocks ids={_r49_what_ids}", _r49_stale_max_id=_r49_h - 1)
+            if _keys - _r49_await:
+                self.consensus._prewarm_background(_keys - _r49_await)
         except Exception as _e:
             logger.warning(f"[R35] import pre-warm failed ({_e}) — verify will generate in-process")
         _ids = [int(_b.get("id", -1)) for _b in (blocks_data or []) if isinstance(_b, dict)]
@@ -20390,6 +22045,37 @@ class MicroCoreNode:
             self._import_lock_holder = None
             self._import_lock.release()
 
+    def _log_import_skip(self, bid, reason, msg):
+        """R50 (noise-1): log an IMPORT skip line once per (block,
+        reason) per 60 s window, counting the repeats. On window
+        rollover the suppressed count is logged once, then the fresh
+        line. The first-per-block line stays, so sync-retry behaviour
+        stays visible; a peer re-delivering the same gapped batch no
+        longer emits one line per block per delivery. Fail-open: any
+        helper error still logs the line once (never loses a skip)."""
+        try:
+            _dedup = getattr(self, "_import_skip_dedup", None)
+            if _dedup is None:
+                _dedup = self._import_skip_dedup = {}
+            _now = time.monotonic()
+            if len(_dedup) > 512:
+                for _k in [k for k, v in _dedup.items() if _now - v[0] >= 60.0]:
+                    del _dedup[_k]
+            _ent = _dedup.get((bid, reason))
+            if _ent is None:
+                _dedup[(bid, reason)] = [_now, 0]
+                logger.debug(msg)
+                return
+            if _now - _ent[0] >= 60.0:
+                if _ent[1]:
+                    logger.debug(f"[IMPORT] {reason} block {bid}: {_ent[1]} repeat skip(s) suppressed in the last 60 s")
+                _dedup[(bid, reason)] = [_now, 0]
+                logger.debug(msg)
+            else:
+                _ent[1] += 1
+        except Exception:
+            logger.debug(msg)
+
     async def _import_blocks_inner(self, blocks_data: List[Dict]):
         sorted_blocks = sorted(blocks_data, key=lambda x: x['id'])
         for b in sorted_blocks:
@@ -20402,7 +22088,7 @@ class MicroCoreNode:
                 # import the contiguous prefix, instead of
                 # discarding the whole batch on one missing
                 # parent.
-                logger.debug(f"[IMPORT] Block {b['id']} above local tip {self.height} with unknown parent; skipping block")
+                self._log_import_skip(b['id'], "above-tip", f"[IMPORT] Block {b['id']} above local tip {self.height} with unknown parent; skipping block")
                 continue
 
             bid = b['id']
@@ -20467,7 +22153,7 @@ class MicroCoreNode:
                             common_height = ch
                             break
                 if common_height < 0:
-                    logger.debug(f"[IMPORT] Fork at {bid} with unknown parent; skipping")
+                    self._log_import_skip(bid, "fork-unknown-parent", f"[IMPORT] Fork at {bid} with unknown parent; skipping")
                     continue
 
                 our_blocks = await self.block_repo.get_range(common_height + 1, self.height, limit=500)
@@ -20488,27 +22174,41 @@ class MicroCoreNode:
                         if await self._reorg_chain(common_height, their_blocks):
                             await self._relay_verified_blocks(their_blocks)
                         break
-                    logger.debug(f"[IMPORT] Fork at {bid} tied on weight ({our_chain_weight} == {their_chain_weight}); keeping local tip on hash tiebreak")
+                    self._log_import_skip(bid, "fork-tie", f"[IMPORT] Fork at {bid} tied on weight ({our_chain_weight} == {their_chain_weight}); keeping local tip on hash tiebreak")
                     continue
                 else:
-                    logger.debug(f"[IMPORT] Fork at {bid}: our chain heavier ({our_chain_weight} > {their_chain_weight})")
+                    self._log_import_skip(bid, "fork-heavier", f"[IMPORT] Fork at {bid}: our chain heavier ({our_chain_weight} > {their_chain_weight})")
                     continue
 
     async def receive_block(self, block_data: Dict) -> str:
         # R35 (N3): pre-warm BEFORE the import lock (same reason as
         # import_blocks: a cold generation under the lock stalls
         # every other delivery).
-        # R37 (F1): started in the BACKGROUND, never awaited (see
-        # import_blocks: awaiting it parked the whole import behind
-        # a batch of mazes at sizes 17-21, R36 Forward (b)). The
-        # task starts before the import lock; verify awaits the pool
-        # single-flight for a cold key (R37 F3) - no check is skipped.
+        # R49 (fix 8): this block's keys are now AWAITED before the
+        # lock (_r49_prewarm_before_import) when the block is the
+        # next block or a fork candidate (id >= height). A single
+        # block has at most two keys (new + parent), so the wait is
+        # bounded by the pool cap and the lock stays free meanwhile;
+        # verify still recomputes every root. A below-tip block is
+        # disconnected without verify, so it is only
+        # background-warmed. (R37 background-only was the R48 F1
+        # stall for receive_block id=284: verify waited 185.3 s
+        # under the lock for a maze the background task was still
+        # generating.)
+        _what = f"receive_block id={block_data.get('id') if isinstance(block_data, dict) else '?'}"
         try:
             if isinstance(block_data, dict):
-                self.consensus._prewarm_background(self.consensus._maze_keys_for_block(block_data))
+                _r49_keys = self.consensus._maze_keys_for_block(block_data)
+                try:
+                    _r49_bid = int(block_data.get("id", -1))
+                except Exception:
+                    _r49_bid = -1
+                if _r49_keys and _r49_bid >= int(self.height):
+                    await self._r49_prewarm_before_import(_r49_keys, _what, _r49_stale_max_id=_r49_bid)
+                elif _r49_keys:
+                    self.consensus._prewarm_background(_r49_keys)
         except Exception as _e:
             logger.warning(f"[R35] receive pre-warm failed ({_e}) — verify will generate in-process")
-        _what = f"receive_block id={block_data.get('id') if isinstance(block_data, dict) else '?'}"
         # R31 (F10): single-flight import lock (see import_blocks).
         await self._acquire_import_lock(_what)
         try:
@@ -21058,6 +22758,21 @@ class MicroCoreNode:
                                 "INSERT INTO svf_epoch_roots (epoch_id, root_hash, record_count, complete) VALUES ($1,$2,$3,$4) ON CONFLICT (epoch_id) DO UPDATE SET root_hash=$2, record_count=$3, complete=$4",
                                 _eid, _root.hex(), len(_sorted), 1)
                     else:
+                        # AUX-SVF-1 (R50): do NOT delete the root of an epoch
+                        # that is complete at the rollback point. The epoch's
+                        # root depends only on its own 100 evidence records,
+                        # so rolling back blocks AFTER the epoch cannot change
+                        # it. A pruned/snapshot node holds only its window's
+                        # evidence (e.g. 9 of 100 epoch-1 records), so the
+                        # delete destroyed a root it could never recompute --
+                        # and the re-adopted block's sealed snapshot commits
+                        # that root (svfepoch:1), so the re-adoption failed
+                        # the state-root check (block 291, R50 flood).
+                        # Epochs straddling the rollback point (common_height
+                        # below the epoch's last block) still lose their root:
+                        # their root genuinely changes.
+                        if int(common_height) >= (_eid + 1) * SVF_EPOCH_BLOCKS - 1:
+                            continue
                         if self.db.db_type == "sqlite":
                             await self.db.execute_dml("DELETE FROM svf_epoch_roots WHERE epoch_id = ?", _eid)
                         else:
@@ -21752,6 +23467,91 @@ class MicroCoreNode:
                         f"[REORG] rollback of blocks {int(common_height) + 1}..{_sf_hi} "
                         f"left {len(_reorg_shortfalls)} debit shortfall(s) "
                         f"wallets={_sf_wallets}")
+                # AUX-GUARD-1 (R50): fail closed BEFORE the rollback
+                # commits. The rollback reconstructs the fork-point state
+                # from reversals; on a pruned/snapshot node that state can
+                # be wrong (no fork-point balances/mazes -- R50 blocks 183
+                # and 223), and any base divergence makes the re-adoption's
+                # post-apply root differ from the sealed root, so the adopt
+                # deterministically fails AFTER the rollback is committed
+                # (129 attempts on block 223 in the R50 flood). Compare the
+                # reconstructed base root to the fork block's sealed root
+                # here, while the transaction can still roll back: a
+                # mismatch raises, the rollback is discarded, and the node
+                # keeps its pre-reorg state and waits for a snapshot.
+                #
+                # AUX-GUARD-1b (seal-time view): the sealed root commits the
+                # seal-time view -- the fork block's WINNER attestation is
+                # still at its PREVIOUS win, because the attestation upsert
+                # runs AFTER the root check in _append_block. The
+                # reconstructed base holds the POST-fork attestation, so
+                # adjust the snapshot copy to the seal-time view before
+                # comparing: replace the winner's mazeatt entry with its
+                # previous attestation (latest block < fork whose proof
+                # attests that maze). A first-time winner has no previous
+                # attestation -- at seal time there was no attestation row,
+                # so the maze: JOIN yielded no row either, and both keys
+                # are dropped. If no previous attestation is found AND the
+                # node's history is pruned (min stored block id > 1), the
+                # previous win may simply be pruned away -- the guard cannot
+                # tell, so it skips (fail-open: the reorg proceeds exactly
+                # as before, and the adopt's own root check still protects
+                # correctness). The adjustment touches only the in-memory
+                # snapshot copy; no DB writes.
+                if int(common_height) > 0 and _fork_block is not None and _fork_block.get('state_root'):
+                    _base_snap = await _state_snapshot_for_block(self.db, self, int(common_height))
+                    _fatt = _fork_block.get('maze_attestation') or {}
+                    _fmid = str(_fatt.get('maze_id', '') or '') if isinstance(_fatt, dict) else ''
+                    _guard_skip = False
+                    if _fmid:
+                        _prev = None
+                        try:
+                            _prows = await self.db.fetch(
+                                "SELECT id, hash, proof FROM blocks WHERE id <= ? AND proof IS NOT NULL ORDER BY id DESC"
+                                if self.db.db_type == "sqlite" else
+                                "SELECT id, hash, proof FROM blocks WHERE id <= $1 AND proof IS NOT NULL ORDER BY id DESC",
+                                int(common_height) - 1)
+                            for _pr in (_prows or []):
+                                try:
+                                    _pp = json.loads(_pr.get("proof") or "{}")
+                                except Exception:
+                                    continue
+                                _pa = _pp.get("maze_attestation")
+                                if isinstance(_pa, dict) and str(_pa.get("maze_id", "")) == _fmid:
+                                    _prev = {"last_size": int(_pa.get("size", 0) or 0),
+                                             "last_block": int(_pr.get("id", 0) or 0),
+                                             "last_block_hash": str(_pr.get("hash", "") or ""),
+                                             "pubkey": str(_pa.get("pubkey", "") or "")}
+                                    break
+                        except Exception:
+                            _prev = None
+                        _matt_key = f"mazeatt:{_fmid}"
+                        _maze_key = f"maze:{_fmid}"
+                        if _prev is not None:
+                            if _matt_key in _base_snap:
+                                _base_snap[_matt_key] = _prev
+                        else:
+                            try:
+                                _min_row = await self.db.fetchrow("SELECT MIN(id) AS m FROM blocks")
+                                _min_id = int((_min_row or {}).get("m") or 0)
+                            except Exception:
+                                _min_id = 0
+                                _guard_skip = True
+                            if not _guard_skip and _min_id > 1:
+                                _guard_skip = True
+                            elif not _guard_skip:
+                                _base_snap.pop(_matt_key, None)
+                                _base_snap.pop(_maze_key, None)
+                    if not _guard_skip:
+                        _base_root = _state_root_from_snapshot(_base_snap)
+                        if _base_root != str(_fork_block.get('state_root', '')):
+                            logger.error(
+                                f"[AUX-GUARD-1] reorg base state mismatch at fork {common_height}: "
+                                f"sealed={str(_fork_block.get('state_root'))[:16]}... computed={str(_base_root)[:16]}... "
+                                f"refusing reorg, rollback aborted")
+                            raise AuxStateError(
+                                f"reorg base state mismatch at fork {common_height}: "
+                                f"sealed root {str(_fork_block.get('state_root'))[:16]}... != computed {_base_root[:16]}...")
                 # NOTE (Run17 reorg-replay fix): the rollback transaction
                 # ENDS here (this `async with` block closes below) and
                 # COMMITS before any new block is appended (Phase B).
@@ -22186,8 +23986,27 @@ class MicroCoreNode:
                     if _k in _e and str(_row.get(_k, "")) != str(_e.get(_k, "")):
                         raise AuxStateError(f"maze_state mismatch for {_mid[:16]} column {_k} in block {block.get('id')}")
             if int(block.get('id', 0)) > 0 and block.get('state_root'):
-                _post_root = await _compute_full_state_root(self.db, self, int(block['id']))
+                # AUX-DIAG-1 (R50): compute the snapshot explicitly -- this is
+                # exactly what _compute_full_state_root does (snapshot +
+                # root), so the success path is unchanged. On mismatch only,
+                # log the full computed snapshot + in-memory SVF dicts so the
+                # divergent key can be pinned from the log. The AuxStateError
+                # below is raised unchanged.
+                _post_snap = await _state_snapshot_for_block(self.db, self, int(block['id']))
+                _post_root = _state_root_from_snapshot(_post_snap)
                 if _post_root != block.get('state_root'):
+                    try:
+                        _svf_e = sorted(getattr(self, 'svf_epoch_roots', {}).keys())
+                        _svf_c = sorted(getattr(self, 'svf_certificates', {}).keys())
+                        _svf_p = sorted(getattr(self, 'svf_profiles', {}).keys())
+                    except Exception:
+                        _svf_e, _svf_c, _svf_p = [], [], []
+                    logger.error(
+                        f"[AUX-DIAG-1] state_root mismatch block {block.get('id')}: "
+                        f"sealed={str(block.get('state_root'))[:16]}... computed={str(_post_root)[:16]}... "
+                        f"keys={sorted(_post_snap.keys())} svf_epoch_roots={_svf_e} "
+                        f"svf_certs={_svf_c} svf_profiles={_svf_p} "
+                        f"snapshot={json.dumps(_post_snap, sort_keys=True, default=str)}")
                     raise AuxStateError(f"state_root of block {block.get('id')} does not match post-apply state")
                 # R21: the post-check just proved this snapshot's
                 # root matches the block's state_root — and this
@@ -22342,9 +24161,10 @@ class MicroCoreNode:
         for mid, mws in list(self.miner_websockets.items()):
             try:
                 await mws.send_json(height_msg)
+                _height_bcast_ok("Import", mid)
             except Exception as _le:
                 # import-path height broadcast must not be silent.
-                logger.warning(f"[Import] height broadcast failed miner {str(mid or '?')[:16]}: {str(_le or '?')[:16]}")
+                _height_bcast_failed("Import", mid, _le)
 
     async def receive_transaction(self, tx_data: Dict) -> bool:
         tx_hash = tx_data.get('tx_hash')
@@ -22404,10 +24224,622 @@ class MicroCoreNode:
             logger.debug(f"[WS] Sent to {miner_id}: {message.get('type')}")
             return True
         except Exception as e:
-            logger.error(f"[WS] Send to {miner_id} failed: {e}")
+            # R50 (noise-4): a dead transport is a disconnect, not an
+            # error -- same R24 quiet rule as the WS handler reply path.
+            # Anything else still logs ERROR.
+            if isinstance(e, (ConnectionResetError, BrokenPipeError)) or "Cannot write to closing transport" in str(e):
+                logger.warning(f"[WS] Send to {miner_id} failed (dead transport): {e}")
+            else:
+                logger.error(f"[WS] Send to {miner_id} failed: {e}")
             if miner_id in self.miner_websockets:
                 del self.miner_websockets[miner_id]
             return False
+
+    def _miner_ws_transport_dead(self, ws) -> bool:
+        # FIX 6 (R48): synchronous dead-socket test for a miner
+        # websocket. aiohttp's ws.closed is only set when the
+        # handler's `async for` reads a CLOSE frame (or close() is
+        # called), so a dead socket reads as live until the reader
+        # runs - which the frozen event loop delays. The transport
+        # state is observable without the reader: a writer whose
+        # transport is closing (peer RST / FIN processed, heartbeat
+        # pong timeout) is dead even while ws.closed is still False.
+        # Returns True only on positive evidence of death; any
+        # surprise (odd object, missing attribute) returns False so
+        # the caller fails closed and keeps the R15 rejection.
+        try:
+            if ws is None or ws.closed:
+                return True
+            writer = getattr(ws, "_writer", None)
+            if writer is None:
+                return True
+            if getattr(writer, "_closing", False):
+                return True
+            transport = getattr(writer, "transport", None)
+            if transport is not None and transport.is_closing():
+                return True
+            return False
+        except Exception:
+            return False
+
+
+    # ---- R50-LOTTERY-1: foreign-miner lottery (node side) ----
+    def _r50_foreign_host_peer(self, miner_id: str):
+        """The live P2P peer hosting a foreign miner, or None. A
+        miner whose host is not currently connected is not
+        reachable for a signing relay, so it is not a foreign
+        winner."""
+        if not miner_id:
+            return None
+        _info = self._r50_foreign_miners.get(miner_id)
+        if not _info:
+            return None
+        _host = _info.get("host_node_id")
+        if not _host:
+            return None
+        for _p in list(self.p2p.peers.values()):
+            if getattr(_p, "node_id", None) == _host and not getattr(_p, "banned", False):
+                return _p
+        return None
+
+    @staticmethod
+    def _r50_reg_canonical(reg: dict) -> bytes:
+        """Canonical bytes for a REG's host signature: every field
+        except the signature itself, in the module's canonical
+        JSON."""
+        return canonical_json_bytes({k: v for k, v in reg.items() if k != "host_signature"})
+
+    async def _r50_build_maze_reg(self, miner_id: str):
+        """Build the host-signed REG payload for a locally-connected
+        miner, or None. The row is the live maze row; the catch is
+        the latest unsealed proof for the maze's current size
+        (pending first, then maze_proofs)."""
+        _mrow = await self.miner_repo.get(miner_id)
+        if not _mrow:
+            return None
+        _mid = str(_mrow.get("block_signing_pub") or "")
+        if not _mid or not self.priv:
+            return None
+        # R50-FIX: MazeRepo.get(miner_id) returns a LIST of rows,
+        # not a dict -- the maze row is fetched by maze_id (single
+        # dict), falling back to the miner's first row.
+        _mzrow = await self.maze_repo.get_by_maze_id(_mid)
+        if not _mzrow:
+            _rows = await self.maze_repo.get_by_miner_id(miner_id) or []
+            _mzrow = dict(_rows[0]) if _rows else None
+        if not _mzrow:
+            return None
+        _sz = int(_mzrow.get("size", 0) or 0)
+        _catch = None
+        _cons = getattr(self, "consensus", None)
+        _pend = getattr(_cons, "_pending_maze_updates", None) or []
+        for _pu in reversed(list(_pend)):
+            if not isinstance(_pu, dict):
+                continue
+            if str(_pu.get("maze_id") or _pu.get("miner_id") or "") != _mid:
+                continue
+            if _valid_maze_size(_pu.get("new_size")) == _sz and _pu.get("caught_at_nonce") is not None:
+                _catch = dict(_pu)
+                break
+        if _catch is None and _sz > MIN_MAZE_SIZE:
+            try:
+                _pr = await self.maze_proof_repo.get_for_size(_mid, _sz)
+                if _pr:
+                    _pj = _pr.get("proof_json", "") if isinstance(_pr, dict) else ""
+                    _rec = json.loads(_pj) if isinstance(_pj, str) and _pj else None
+                    if isinstance(_rec, dict) and _rec.get("caught_at_nonce") is not None:
+                        _catch = dict(_rec)
+            except Exception:
+                _catch = None
+        _reg = {
+            "miner_id": miner_id,
+            "wallet": _mrow.get("wallet", ""),
+            "public_key": _mrow.get("pub", ""),
+            "block_signing_pub": _mid,
+            "maze_id": _mid,
+            "host_node_id": self.node_id,
+            "host_pub": self.pub or "",
+            "host_height": self.height,
+            "row": dict(_mzrow),
+            "catch": _catch,
+        }
+        _reg["host_signature"] = sign_bytes(self.priv, self._r50_reg_canonical(_reg))
+        return _reg
+
+    async def _r50_send_reg(self, miner_id: str):
+        """Broadcast one local miner's REG to all peers."""
+        try:
+            _reg = await self._r50_build_maze_reg(miner_id)
+            if _reg is None:
+                logger.debug(f"[R50-REG-1] build returned None for {miner_id[:16]} -- not sent")
+                return
+            await self.p2p.broadcast_message(MSG_MAZE_REG, json.dumps(_reg, default=str).encode())
+            logger.info(f"[R50-REG-1] sent REG for {miner_id[:16]} maze {str(_reg.get('maze_id', ''))[:16]} size {(_reg.get('row') or {}).get('size')}")
+        except Exception as _e:
+            logger.debug(f"[R50-REG-1] send failed for {miner_id[:16]}: {_e}")
+
+    async def _r50_broadcast_local_regs(self):
+        """Broadcast REGs for every locally-connected miner."""
+        for _mid in list(self.miner_websockets):
+            await self._r50_send_reg(_mid)
+
+    async def _r50_send_regs_to_peer(self, peer):
+        """Send every local REG to one peer (new-peer connect)."""
+        for _mid in list(self.miner_websockets):
+            try:
+                _reg = await self._r50_build_maze_reg(_mid)
+                if _reg is None:
+                    continue
+                await self.p2p._send_message(peer, MSG_MAZE_REG, json.dumps(_reg, default=str).encode())
+            except Exception:
+                pass
+
+    async def _r50_hash_in_chain(self, block_hash: str) -> bool:
+        """True when a hash is a block in this node's chain."""
+        try:
+            _rows = await self.db.fetch(
+                "SELECT 1 FROM blocks WHERE hash = ? LIMIT 1", str(block_hash))
+            return bool(_rows)
+        except Exception:
+            return False
+
+    async def _r50_handle_maze_reg(self, peer, reg: dict):
+        """Validate and apply a gossiped maze registration, then
+        forward it once (seen-dedup). Accepted only if: the host
+        signature verifies under host_pub, host_node_id ==
+        address(host_pub), the wallet matches the identity pub,
+        miner_id derives from the maze pub, the maze row
+        regenerates to its claimed root, and the row is newer than
+        the stored one. A miner connected here is never
+        overwritten by a REG. The original register signature is
+        NOT stored by the node, so it cannot be re-attached; the
+        host's signature covers the registration fields."""
+        try:
+            if getattr(self, "consensus", None) is None:
+                return
+            _mid = str(reg.get("miner_id") or "")
+            _wallet = str(reg.get("wallet") or "")
+            _pub = str(reg.get("public_key") or "")
+            _maze = str(reg.get("maze_id") or "")
+            _bsp = str(reg.get("block_signing_pub") or "")
+            _host = str(reg.get("host_node_id") or "")
+            _hpub = str(reg.get("host_pub") or "")
+            _hsig = str(reg.get("host_signature") or "")
+            _row = reg.get("row")
+            if not (_mid and _wallet and _pub and _maze and _bsp and _host and _hpub and _hsig):
+                logger.debug(f"[R50-REG-1] reject {_mid[:16]}: missing fields")
+                return
+            if _maze != _bsp:
+                logger.debug(f"[R50-REG-1] reject {_mid[:16]}: maze_id != block_signing_pub")
+                return
+            if _host.lower() != pubkey_to_address(_hpub).lower():
+                logger.debug(f"[R50-REG-1] reject {_mid[:16]}: host_node_id != address(host_pub)")
+                return
+            if not verify_signature_bytes(_hpub, self._r50_reg_canonical(reg), _hsig):
+                logger.debug(f"[R50-REG-1] reject {_mid[:16]}: host signature invalid")
+                return
+            if _wallet.lower() != pubkey_to_address(_pub).lower():
+                logger.debug(f"[R50-REG-1] reject {_mid[:16]}: wallet != address(identity pub)")
+                return
+            try:
+                _der = "PC_" + hashlib.sha256(f"{pubkey_to_address(_bsp)}_mcx_miner".encode()).hexdigest()[:32].upper()
+            except Exception:
+                return
+            if not (_der == _mid or _mid.startswith(_der + "_")):
+                logger.debug(f"[R50-REG-1] reject {_mid[:16]}: miner_id does not derive from maze pub")
+                return
+            if not isinstance(_row, dict):
+                logger.debug(f"[R50-REG-1] reject {_mid[:16]}: row not a dict")
+                return
+            if not await self.consensus._r50_validate_row_snapshot(_row, _mid, _maze):
+                logger.debug(f"[R50-REG-1] reject {_mid[:16]}: row snapshot invalid (regen/root/bounds)")
+                return
+            if _mid in self.miner_websockets:
+                logger.debug(f"[R50-REG-1] reject {_mid[:16]}: miner connected here")
+                return
+            _ex = await self.miner_repo.get(_mid)
+            if _ex is not None and str(_ex.get("node_id") or "") == self.node_id:
+                logger.debug(f"[R50-REG-1] reject {_mid[:16]}: miner row is local")
+                return
+            # R50-FIX: MazeRepo.get(miner_id) returns a LIST -- the
+            # stored row for THIS maze is found by maze_id.
+            _cur = None
+            for _cr in (await self.maze_repo.get_by_miner_id(_mid) or []):
+                if str(_cr.get("maze_id", "") or "") == _maze:
+                    _cur = _cr
+                    break
+            if _cur is not None:
+                _cur_key = (int(_cur.get("movenonce", 0) or 0), int(_cur.get("growthcount", 0) or 0))
+                _new_key = (int(_row.get("movenonce", 0) or 0), int(_row.get("growthcount", 0) or 0))
+                if _new_key <= _cur_key:
+                    logger.debug(f"[R50-REG-1] reject {_mid[:16]}: row not newer than stored {_cur_key} vs {_new_key}")
+                    return
+            if _ex is None:
+                try:
+                    await self.miner_repo.create({
+                        "miner_id": _mid, "wallet": _wallet, "pub": _pub,
+                        "block_signing_pub": _bsp, "node_id": _host,
+                        "active": 0, "last_ping": time.time(),
+                    })
+                except Exception:
+                    return
+            else:
+                try:
+                    _ex["node_id"] = _host
+                    _ex["active"] = 0
+                    _ex["block_signing_pub"] = _bsp
+                    await self.miner_repo.update(_ex)
+                except Exception:
+                    return
+            try:
+                await self.maze_repo.upsert(dict(_row))
+            except Exception:
+                return
+            self._r50_foreign_miners[_mid] = {"maze_id": _maze, "host_node_id": _host}
+            _catt = reg.get("catch")
+            if isinstance(_catt, dict):
+                try:
+                    await self.consensus._r50_apply_catch_record(_catt, _mid)
+                except Exception:
+                    pass
+            logger.info(f"[R50-REG-1] foreign miner {_mid[:16]} maze {_maze[:16]} size {_row.get('size')} host {_host[:16]}")
+            _key = (_mid, int(_row.get("movenonce", 0) or 0), int(_row.get("growthcount", 0) or 0), _host)
+            if _key in self._r50_seen_regs:
+                return
+            self._r50_seen_regs[_key] = time.time()
+            while len(self._r50_seen_regs) > 1024:
+                self._r50_seen_regs.pop(next(iter(self._r50_seen_regs)))
+            try:
+                await self.p2p.broadcast_message(MSG_MAZE_REG, json.dumps(reg, default=str).encode(), exclude={peer.address})
+            except Exception:
+                pass
+        except Exception:
+            return
+
+    async def _r50_send_sign_req(self, peer, miner_id: str, block: dict,
+                                 pending_txs: list, prev_hash: str, block_id: int) -> bool:
+        """Send a signing relay request to the winner's host peer.
+        True when the request was enqueued (the host's reply, or
+        its absence at the 60 s timeout, decides delivery). False
+        only when the peer is gone/banned before the send."""
+        try:
+            if peer is None or getattr(peer, "banned", False):
+                return False
+            if getattr(peer, "address", None) not in self.p2p.peers:
+                return False
+            await self.p2p._send_message(peer, MSG_SIGN_REQ, json.dumps({
+                "miner_id": miner_id, "block_id": block_id,
+                "block": block, "pending_txs": pending_txs,
+                "prev_hash": prev_hash,
+            }, default=str).encode())
+            return True
+        except Exception:
+            return False
+
+    async def _r50_handle_sign_req(self, peer, req: dict):
+        """A producer asks this node (the winner's host) to get the
+        winner's signature. Validates the request, sends the
+        identical produce_block to the local miner, and returns the
+        signed block (or an error) via MSG_SIGN_RESP. The producer
+        waits 60 s; this node waits 50 s so its reply lands inside
+        the producer's window."""
+        _mid = str(req.get("miner_id") or "")
+        _block = req.get("block") or {}
+        _bid = int(req.get("block_id") or _block.get("id") or 0)
+        _ptx = req.get("pending_txs") or []
+        _ph = str(req.get("prev_hash") or "")
+
+        async def _resp(**kw):
+            try:
+                await self.p2p._send_message(peer, MSG_SIGN_RESP, json.dumps({
+                    "miner_id": _mid, "block_id": _bid, **kw,
+                }, default=str).encode())
+            except Exception:
+                pass
+
+        if not _mid or not isinstance(_block, dict) or not _bid:
+            return
+        if _mid not in self.miner_websockets:
+            await _resp(error="miner not connected here", delivery_failed=True)
+            return
+        # R51-F1: self.height is the NEXT block id (tip + 1 -- set
+        # so at load, append and sync), so a relayed block is next
+        # exactly when _bid == self.height. The old `+ 1` demanded
+        # tip + 2 and rejected every correctly-synced host ("block
+        # 122 is not next at host height 122"), so no foreign win
+        # was ever relay-signed (flood run 1: 53 + 57 rejections,
+        # 0 relayed wins; blocks 120/121 won only host-locally).
+        if _bid != self.height:
+            await _resp(error=f"block {_bid} is not next at host height {self.height}", delivery_failed=True)
+            return
+        if _ph and not await self._r50_hash_in_chain(_ph):
+            await _resp(error="prev_hash not in host chain", delivery_failed=True)
+            return
+        _att = _block.get("maze_attestation") or {}
+        # R50-FIX: MazeRepo.get(miner_id) returns a LIST -- the
+        # winner's row is the miner's first maze row.
+        _mrows = await self.maze_repo.get_by_miner_id(_mid) or []
+        _mrow = dict(_mrows[0]) if _mrows else None
+        if _mrow is not None:
+            _asz = int(_att.get("size", 0) or 0)
+            # R51-F4: reject only when the sealed size EXCEEDS the
+            # host's live size. A sealed size smaller than live is
+            # a proven past state (the winner grew after staging)
+            # and chain verify accepts it; only a larger sealed
+            # size is an unproven claim. (Smoke run 1: 33 such
+            # rejections, the dominant relay failure once the F1
+            # off-by-one was fixed; the winner's size races ahead
+            # of the staged block while the miner keeps catching.)
+            if _asz and _asz > int(_mrow.get("size", 0) or 0):
+                await _resp(error="attestation size exceeds host live size", delivery_failed=True)
+                return
+            _amid = str(_att.get("maze_id", "") or "")
+            if _amid and _amid != str(_mrow.get("maze_id", "") or ""):
+                await _resp(error="attestation maze != host maze", delivery_failed=True)
+                return
+        _fut0 = self._block_sign_futures.get(_mid)
+        if _fut0 is not None and not _fut0.done():
+            await _resp(error="miner busy (local signing in flight)", delivery_failed=True)
+            return
+        _fut = asyncio.get_event_loop().create_future()
+        self._block_sign_futures[_mid] = _fut
+        try:
+            _ok = await self.send_to_miner(_mid, {
+                "type": "produce_block", "block": _block,
+                "pending_txs": _ptx, "prev_hash": _ph, "height": _bid,
+            })
+        except Exception as _e:
+            self._block_sign_futures.pop(_mid, None)
+            await _resp(error=f"delivery to miner failed: {_e}", delivery_failed=True)
+            return
+        if not _ok:
+            self._block_sign_futures.pop(_mid, None)
+            await _resp(error="delivery to miner failed (dead socket)", delivery_failed=True)
+            return
+        try:
+            _signed = await asyncio.wait_for(_fut, timeout=50.0)
+        except (asyncio.TimeoutError, TimeoutError):
+            self._r50_relay_late[(_mid, _bid)] = {"peer_address": peer.address, "until": time.time() + 120}
+            self._block_sign_futures.pop(_mid, None)
+            await _resp(error="signing timeout (delivered, miner silent 50 s)", delivery_failed=False)
+            return
+        except Exception as _e:
+            self._block_sign_futures.pop(_mid, None)
+            await _resp(error=f"signing failed: {_e}", delivery_failed=True)
+            return
+        self._block_sign_futures.pop(_mid, None)
+        await _resp(signed_block=_signed)
+
+    async def _r50_handle_sign_resp(self, peer, resp: dict):
+        """Complete the producer's signing future for a relayed
+        request, or stash a late signature for the late path."""
+        _mid = str(resp.get("miner_id") or "")
+        _bid = int(resp.get("block_id") or 0)
+        if not _mid:
+            return
+        _fut = self._block_sign_futures.get(_mid)
+        if resp.get("signed_block") is not None:
+            _signed = resp["signed_block"]
+            if not isinstance(_signed, dict):
+                return
+            if _fut is not None and not _fut.done():
+                _fut.set_result(_signed)
+                return
+            if resp.get("late"):
+                _hold = self._late_sign_hold.get(_bid)
+                if _hold is not None and _mid == _hold.get("winner_miner_id"):
+                    try:
+                        _ub = _hold["unsigned_block"]
+                        _stripped = {k: v for k, v in _signed.items() if k not in CONSENSUS_EXCLUDED_FIELDS}
+                        _bh = hashlib.sha256(canonical_json_bytes(_stripped)).hexdigest()
+                        _cmp = ("id", "phash", "ts", "transactions", "state_root", "maze_updates", "maze_attestation", "reward_wallet", "reward", "winner", "miners", "slashes")
+                        _tampered = any(_signed.get(_fk) != _ub.get(_fk) for _fk in _cmp)
+                        _ok = (
+                            _signed.get("hash") == _bh
+                            and _signed.get("producer_pub") == str((_ub.get("maze_attestation") or {}).get("maze_id", ""))
+                            and verify_signature_bytes(_signed.get("producer_pub", ""), bytes.fromhex(_bh), _signed.get("signature", ""))
+                            and not _tampered
+                            and int(_signed.get("id", -1)) == int(_ub.get("id", -2))
+                        )
+                    except Exception:
+                        _ok = False
+                    if _ok and self._late_sign_hold.get(_bid) is _hold:
+                        self._late_signed_blocks[_bid] = _signed
+                        self._next_block_time = time.time()
+                        logger.info(f"[R50-RELAY-LATE-1] accepted late relayed signature for {_mid[:16]} block {_bid} -- will seal on the next produce_block, no slash")
+                _n0 = len(self.consensus._pending_slashes) + len(self.consensus._deferred_slashes)
+                self.consensus._pending_slashes = [
+                    _ev for _ev in self.consensus._pending_slashes
+                    if not (_ev.get("reason") == "signing_refusal" and _ev.get("miner_id") == _mid and (_bid == 0 or _ev.get("block_id") == _bid))
+                ]
+                self.consensus._deferred_slashes = [
+                    _ev for _ev in self.consensus._deferred_slashes
+                    if not (_ev.get("reason") == "signing_refusal" and _ev.get("miner_id") == _mid and (_bid == 0 or _ev.get("block_id") == _bid))
+                ]
+                if len(self.consensus._pending_slashes) + len(self.consensus._deferred_slashes) != _n0:
+                    logger.info(f"[WS] Late relayed block_signed from {_mid[:16]} forgave pending signing_refusal slash (block {_bid})")
+            return
+        _err = str(resp.get("error") or "relay failed")
+        _dfail = bool(resp.get("delivery_failed"))
+        if _fut is not None and not _fut.done():
+            if _dfail:
+                _fut.set_exception(RuntimeError(f"relay delivery failed: {_err}"))
+            else:
+                _fut.set_exception(_R50RelayTimeoutError(f"relay signing timeout: {_err}"))
+
+
+    def _miner_id_held_live(self, miner_id: str, live_ws) -> bool:
+        # R50-SUPERSEDE-LIVE-1 (R15 race): a miner_id is held by a live
+        # connection from the moment its socket authenticates, not only
+        # after its maze is sent. The old gate (maze sent only) left a
+        # race: a second miner registering during the first's maze-init
+        # (seconds of pool generation) bypassed R15 entirely, then the
+        # R44 close stole the id -- the first miner was orphaned and
+        # the second kept the base id (04-seal: B won the race, A
+        # rotated instead). A socket whose handler is alive and whose
+        # session names this miner_id is a live registering miner; a
+        # dead/abandoned socket's session is popped on close, so it
+        # cannot look held. The supersede/probe still run first, so
+        # recovery of a stale socket is unaffected.
+        if miner_id in self._miner_maze_sent:
+            return True
+        _s = self.ws_sessions.get(live_ws) or {}
+        return _s.get("miner_id") == miner_id
+
+
+    async def _supersede_same_maze_ws(self, miner_id: str, new_maze_id, new_ws) -> bool:
+        # R50 (recovery-identity): the socket holding miner_id belongs
+        # to the SAME miner -- not another device -- when the
+        # re-register presents the same maze key the old socket
+        # registered with. The maze key is the miner's block-signing
+        # identity (IDEA5-MAZE-KEY-BINDING-1); a genuinely different
+        # miner on the same wallet has a different maze keypair (R14)
+        # and still hits the R15 rejection. The FIX6 probe cannot
+        # prove a dead socket when the event loop is starved (flood:
+        # the old handler's finally ran 58 s after the miner's clean
+        # close, far past the probe's 7 s window), so same-key
+        # identity decides here, gated by R50-SUPERSEDE-IDENT-1:
+        # the matched key must NOT be the wallet identity key.
+        # Fails closed: no
+        # maze recorded on either side means no supersede. Returns
+        # True when the old socket was superseded (entry removed).
+        try:
+            _old_ws = self.miner_websockets.get(miner_id)
+            if _old_ws is None or _old_ws is new_ws:
+                return False
+            _old_sess = self.ws_sessions.get(_old_ws) or {}
+            _old_maze = _old_sess.get("maze_id")
+            if not _old_maze or not new_maze_id:
+                return False
+            if str(_old_maze) != str(new_maze_id):
+                return False
+            # R50-SUPERSEDE-IDENT-1: a same-key match proves identity
+            # only when the key is a distinct stored/generated maze
+            # key. With no stored maze key a miner falls back to the
+            # identity keypair as its maze key, so ANY fresh miner on
+            # this wallet presents the same key -- the match is
+            # meaningless there, and superseding would displace the
+            # live first miner and break the R14 rotation (04-seal).
+            # A silence gate cannot replace this: at re-registration
+            # time a stale socket and a live socket have both been
+            # quiet for ~1 s (starved repro re-registers 1 s after
+            # the freeze). A refused supersede falls through to the
+            # FIX6 probe, then the R15 rejection.
+            try:
+                _row = await self.miner_repo.get(miner_id)
+            except Exception:
+                _row = None
+            _ident = str((_row or {}).get("pub") or "")
+            # R50-SUPERSEDE-WAIT-2: the identity-key match no longer
+            # refuses outright. A fresh miner uses the identity key
+            # as its maze key, so the recovering P2 presents it just
+            # like the second miner in 04-seal -- the key alone
+            # cannot separate them. Only the old socket's liveness
+            # over time can, so fall through to the wait below, which
+            # now runs for ALL keys.
+            if _ident and str(new_maze_id).lower() == _ident.lower():
+                logger.info(f"[WS] R50 supersede check for miner {miner_id[:16]}...: maze key is the wallet identity key (fresh miner); liveness wait decides")
+            # R50-SUPERSEDE-WAIT-1: the key is a distinct stored key,
+            # so the match proves identity -- but only if the old
+            # socket is actually dead. A live socket speaks again
+            # (a navigating miner sends a move every ~1 s); a frozen
+            # socket never does. A one-instant silence gate cannot
+            # tell them apart (the starved repro re-registers 1-3 s
+            # after the freeze), so wait until the old socket has been
+            # silent for 12 s (inside the miner's 30 s register recv
+            # timeout). If it speaks during the wait it is live and
+            # the supersede is refused; if its session vanishes the
+            # handler already tore it down.
+            _last = _old_sess.get("last_msg") or _old_sess.get("connected_at") or 0
+            while True:
+                _age = time.monotonic() - float(_last)
+                if _age >= 12.0:
+                    break
+                await asyncio.sleep(0.5)
+                _cur = self.ws_sessions.get(_old_ws)
+                if _cur is None:
+                    break
+                _nl = _cur.get("last_msg")
+                if _nl and float(_nl) > float(_last):
+                    logger.info(f"[WS] R50 supersede refused for miner {miner_id[:16]}...: old socket spoke {_age:.1f}s into the wait (live miner, R15 applies)")
+                    return False
+                if _nl:
+                    _last = float(_nl)
+        except Exception:
+            return False
+        try:
+            await asyncio.wait_for(_old_ws.close(), timeout=1.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        if self.miner_websockets.get(miner_id) is _old_ws:
+            del self.miner_websockets[miner_id]
+        self._miner_maze_sent.discard(miner_id)
+        logger.info(f"[WS] R50 superseded same-maze socket for miner {miner_id[:16]}... (reconnect allowed)")
+        return True
+
+    async def _release_dead_miner_ws(self, miner_id: str, old_ws) -> bool:
+        # FIX 6 (R48): probe the socket currently holding miner_id
+        # and release it if it is proven dead, so a miner whose own
+        # connection dropped can re-register on the same id instead
+        # of being rejected as "another device". Returns True when
+        # the old socket is dead and the miner_websockets entry for
+        # miner_id no longer points at it (released here, or already
+        # released by the old handler's finally / cleanup_miners).
+        # Returns False when the old socket is live or its liveness
+        # cannot be proven either way - the caller then keeps the
+        # R15 rejection, so a genuinely live miner is never
+        # displaced. Death is proven three ways: (1) aiohttp .closed
+        # / writer-or-transport closing; (2) a ping write raising
+        # "Cannot write to closing transport" (aiohttp raises this
+        # from send_frame when the transport is closing; a live
+        # miner's client auto-pongs a ping at the protocol level, so
+        # a successful ping is NOT proof of life and is never
+        # treated as one); (3) the old handler's reader processing
+        # the CLOSE the miner already sent, which only needs a few
+        # loop slices - the wait below yields up to 5 s for that
+        # release to land. A silently vanished peer (half-open TCP,
+        # no RST/FIN) is provable by none of these; that case still
+        # falls back to the 60 s heartbeat pong timeout and
+        # cleanup_miners (see the last_ping restore at the register
+        # site, which stops a rejected reconnect from re-arming the
+        # cleanup timer).
+        if self.miner_websockets.get(miner_id) is not old_ws:
+            return True
+        dead = self._miner_ws_transport_dead(old_ws)
+        if not dead:
+            try:
+                await asyncio.wait_for(old_ws.ping(), timeout=2.0)
+            except asyncio.CancelledError:
+                raise
+            except (ConnectionResetError, BrokenPipeError, RuntimeError):
+                dead = True
+            except Exception:
+                dead = False
+            if not dead:
+                dead = self._miner_ws_transport_dead(old_ws)
+        if not dead:
+            for _ in range(50):
+                await asyncio.sleep(0.1)
+                if self.miner_websockets.get(miner_id) is not old_ws:
+                    return True
+                if self._miner_ws_transport_dead(old_ws):
+                    dead = True
+                    break
+        if not dead:
+            return False
+        if self.miner_websockets.get(miner_id) is old_ws:
+            del self.miner_websockets[miner_id]
+        self._miner_maze_sent.discard(miner_id)
+        try:
+            await asyncio.wait_for(old_ws.close(), timeout=1.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        logger.info(f"[WS] FIX6 released dead socket for miner {miner_id[:16]}... (reconnect allowed)")
+        return True
 
     async def cleanup_miners(self):
         timeout = ACTIVE_MINER_WINDOW_SEC
@@ -22420,6 +24852,13 @@ class MicroCoreNode:
             else:
                 age = (now - last_ping.timestamp()) if hasattr(last_ping, 'timestamp') else 9999
             if age > timeout:
+                # R44: skip deactivation while registration is in
+                # flight - last_ping is frozen at register time
+                # during maze generation. Bound to 300 s so a
+                # miner that never completes still gets cleaned up.
+                _reg = self._registering_miners.get(miner['miner_id'])
+                if _reg is not None and (time.monotonic() - _reg[0]) < 300:
+                    continue
                 miner['active'] = False
                 await self.miner_repo.update(miner)
                 self.miners.pop(miner['miner_id'], None)
@@ -23188,21 +25627,31 @@ class MicroCoreNode:
     async def _listener_probe(self, host, port, path):
         # LISTENER-WATCHDOG-1: plain HTTP GET against a listener. Any
         # complete HTTP response means the listener is alive; a refused
-        # or timed-out connection means it is dead. Returns True/False,
-        # never raises.
+        # or timed-out connection means it is dead. Returns
+        # (alive, reason) with reason "ok", "refused",
+        # "connect-timeout", "connect-error:<Type>", "read-timeout",
+        # "read-error:<Type>" or "non-http"; never raises.
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(host, port), timeout=5)
-        except Exception:
-            return False
+        except ConnectionRefusedError:
+            return False, "refused"
+        except (asyncio.TimeoutError, TimeoutError):
+            return False, "connect-timeout"
+        except Exception as _e:
+            return False, f"connect-error:{type(_e).__name__}"
         try:
             writer.write(
                 f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
             await writer.drain()
             data = await asyncio.wait_for(reader.read(256), timeout=5)
-            return data.startswith(b"HTTP/")
-        except Exception:
-            return False
+            if data.startswith(b"HTTP/"):
+                return True, "ok"
+            return False, "non-http"
+        except (asyncio.TimeoutError, TimeoutError):
+            return False, "read-timeout"
+        except Exception as _e:
+            return False, f"read-error:{type(_e).__name__}"
         finally:
             try:
                 writer.close()
@@ -23223,6 +25672,11 @@ class MicroCoreNode:
             await asyncio.wait_for(old.stop(), timeout=5)
         except Exception as _e:
             logger.warning(f"[LISTENER] {rec['name']} old site stop failed (ignored): {_e}")
+        # R44: let already-scheduled old-server accept callbacks
+        # drain before the new server arms its first accept
+        # (narrows the CPython gh-109564 close race). Do not
+        # await wait_closed() - it can stall on live connections.
+        await asyncio.sleep(0)
         try:
             site = web.TCPSite(rec["runner"], rec["host"], rec["port"])
             await site.start()
@@ -23243,8 +25697,49 @@ class MicroCoreNode:
         # 15 s; after 3 consecutive failed probes, rebind it. Same app,
         # same port, same chain — no restart, no new genesis. Never
         # raises: a watchdog failure must not kill the node.
+        # R45: if the cycle was woken by the probe-now event (a
+        # genuine _attach assert), a single failed probe rebinds
+        # immediately - the assert corroborates the failure.
+        # Timeout-driven cycles still require 3 in a row.
+        # R48 FIX 3: the wake proves only that SOME listener died,
+        # not which one, and a probe can fail transiently while the
+        # loop is frozen - so the fast rebind applies only to a
+        # "refused" probe (nothing listening: the socket is
+        # positively gone). Timeouts still count 1 toward 3.
         while True:
-            await asyncio.sleep(15)
+            # R44: wait for the probe-now event (set by the loop
+            # exception handler on an _attach AssertionError) with
+            # the 15 s cycle as timeout, so a dead accept loop is
+            # probed within seconds instead of after 3 x 15 s.
+            # R45: track whether this cycle was woken by the
+            # probe-now event (a genuine _attach assert fired,
+            # so a listener is positively dead) vs the 15 s
+            # timeout. wait_for returns normally only when the
+            # event was set; TimeoutError means it timed out.
+            _r45_event_wake = False
+            _r44_ev = getattr(self, "_listener_probe_now", None)
+            if _r44_ev is not None:
+                try:
+                    await asyncio.wait_for(_r44_ev.wait(), timeout=15)
+                    _r45_event_wake = True
+                except asyncio.TimeoutError:
+                    pass
+                _r44_ev.clear()
+            else:
+                await asyncio.sleep(15)
+            # R43: the probe runs on the same event loop it tests.
+            # If the loop is starved, the probe times out even though
+            # the listener is alive - and 3 such false failures
+            # rebind a healthy listener, dropping in-flight
+            # handshakes. Measure loop lag first; if the loop is
+            # unresponsive, the probe result is meaningless, so skip
+            # this cycle instead of counting a failure.
+            _r43_lag_t0 = time.monotonic()
+            await asyncio.sleep(0)
+            _r43_lag = time.monotonic() - _r43_lag_t0
+            if _r43_lag > 2.0:
+                logger.info(f"[LISTENER] loop lag {_r43_lag:.1f}s - probe skipped (listener not declared dead)")
+                continue
             for rec in sites:
                 try:
                     host = rec["host"]
@@ -23254,15 +25749,26 @@ class MicroCoreNode:
                         probe_host = "::1"
                     else:
                         probe_host = host
-                    alive = await self._listener_probe(probe_host, rec["port"], rec["path"])
+                    alive, _reason = await self._listener_probe(probe_host, rec["port"], rec["path"])
                 except Exception as _e:
                     logger.warning(f"[LISTENER] {rec['name']} probe error (ignored): {_e}")
                     continue
                 if alive:
                     rec["fails"] = 0
                     continue
-                rec["fails"] += 1
-                logger.warning(f"[LISTENER] {rec['name']} probe failed ({rec['fails']}/3)")
+                if _r45_event_wake and _reason == "refused":
+                    # R48 FIX 3: event-driven wake + "refused" - the
+                    # _attach assert plus nothing listening on the
+                    # port proves THIS listener is dead, so one
+                    # failed probe rebinds immediately (fails = 3).
+                    # Any other reason (timeout etc.) only proves
+                    # the loop may be frozen, so it counts 1 toward
+                    # 3 like a timeout-driven cycle - a healthy
+                    # listener is never rebound on one slow probe.
+                    rec["fails"] = 3
+                else:
+                    rec["fails"] += 1
+                logger.warning(f"[LISTENER] {rec['name']} probe failed ({rec['fails']}/3) [{_reason}]")
                 if rec["fails"] < 3:
                     continue
                 rec["fails"] = 0
@@ -23274,6 +25780,48 @@ class MicroCoreNode:
     async def _run_websocket(self):
         from aiohttp import web, WSMsgType
         from aiohttp.web import Application, Request, Response, WebSocketResponse
+        # WSREG-LOOPLAG-1: off-loop event-loop lag monitor. A watchdog
+        # ON the loop cannot report a frozen loop (it freezes too);
+        # this thread posts a call_soon_threadsafe probe every 0.5 s
+        # and logs the worst lag per 60 s window, plus a WARNING with
+        # all thread stacks when lag exceeds 5 s (throttled to once
+        # per 60 s). Logging only; it never touches the loop's work.
+        if not getattr(self, "_wsreg_looplag_started", False):
+            self._wsreg_looplag_started = True
+            try:
+                _ll_loop = asyncio.get_running_loop()
+                _ll_state = {"last_run": None, "max_lag": 0.0, "window_t0": time.monotonic(), "last_warn": 0.0}
+                def _ll_mark(_posted):
+                    _ll_state["last_run"] = time.monotonic()
+                    _ll_lag = _ll_state["last_run"] - _posted
+                    if _ll_lag > _ll_state["max_lag"]:
+                        _ll_state["max_lag"] = _ll_lag
+                def _ll_monitor():
+                    while True:
+                        _t = time.monotonic()
+                        try:
+                            _ll_loop.call_soon_threadsafe(_ll_mark, _t)
+                        except Exception:
+                            return
+                        time.sleep(0.5)
+                        if _ll_state["max_lag"] > 5.0 and time.monotonic() - _ll_state["last_warn"] > 60.0:
+                            _ll_state["last_warn"] = time.monotonic()
+                            try:
+                                _frames = sys._current_frames()
+                                _dump = []
+                                for _tid, _fr in _frames.items():
+                                    _stk = "".join(traceback.format_stack(_fr)[-6:])
+                                    _dump.append(f"--- thread {_tid} ---\n{_stk}")
+                                logger.warning(f"[LOOPLAG] loop lag max={_ll_state['max_lag']:.1f}s\n" + "\n".join(_dump))
+                            except Exception as _e2:
+                                logger.warning(f"[LOOPLAG] lag dump failed: {_e2}")
+                        if time.monotonic() - _ll_state["window_t0"] >= 60.0:
+                            logger.info(f"[LOOPLAG] max loop lag in last 60s: {_ll_state['max_lag']:.2f}s")
+                            _ll_state["max_lag"] = 0.0
+                            _ll_state["window_t0"] = time.monotonic()
+                threading.Thread(target=_ll_monitor, daemon=True, name="wsreg-looplag").start()
+            except Exception as _e2:
+                logger.warning(f"[LOOPLAG] monitor start failed: {_e2}")
 
         @web.middleware
         async def cors_middleware(request, handler):
@@ -23291,8 +25839,16 @@ class MicroCoreNode:
         app = Application(middlewares=[cors_middleware])
 
         async def websocket_handler(request):
+            # WSREG-ACC-1: bracket the WS handshake. A handshake that
+            # never completes leaves only the start line (no "accept
+            # done", no "New connection") - that IS the node-side
+            # trace of a handshake timeout (R50: the miner's 30 s
+            # open_timeout fired with zero node-side lines).
+            _ws_acc_t0 = time.monotonic()
+            logger.info(f"[WS] Accept start from {request.remote}")
             ws = WebSocketResponse(heartbeat=60)
             await ws.prepare(request)
+            logger.info(f"[WS] Accept done from {request.remote} in {time.monotonic() - _ws_acc_t0:.2f}s")
             # R21: real client IP behind a Cloudflare Tunnel —
             # request.remote is the tunnel/proxy IP for every
             # miner, so use the forwarding headers Cloudflare
@@ -23313,7 +25869,7 @@ class MicroCoreNode:
                 logger.warning(f"[WS] Connection from {client_ip} refused: max WS connections per IP ({WS_MAX_CONNECTIONS_PER_IP}) reached")
                 await ws.close(code=1013, message=b"too many connections from this IP")
                 return ws
-            self.ws_sessions[ws] = {"tasks": set(), "client_ip": client_ip}
+            self.ws_sessions[ws] = {"tasks": set(), "client_ip": client_ip, "connected_at": time.monotonic()}
             set_trace_id(f"ws-{new_trace_id()}")
             logger.info(f"[WS] New connection from {client_ip}")
             miner_id = None
@@ -23327,6 +25883,12 @@ class MicroCoreNode:
                                 continue
                             msg_type = data.get("type")
                             session = self.ws_sessions.get(ws)
+                            # R50-SUPERSEDE-WAIT-1: stamp every inbound
+                            # message so _supersede_same_maze_ws can tell
+                            # a live socket from a dead one over time.
+                            # In-memory only.
+                            if session is not None:
+                                session["last_msg"] = time.monotonic()
                             if msg_type == "enc" and session and "pqe_key" in session:
                                 try:
                                     from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _AESGCM
@@ -23339,6 +25901,11 @@ class MicroCoreNode:
                                     logger.warning(f"[WS] PQE decrypt error: {e}")
                                     continue
                             if msg_type == "ping":
+                                # R44: an app-level ping is activity
+                                # - refresh last_ping so a miner is
+                                # not deactivated while it is pinging.
+                                if session and session.get("authenticated") and session.get("miner_id"):
+                                    asyncio.create_task(self.miner_repo.update_last_ping(session["miner_id"]))
                                 await ws.send_json({"type": "pong", "timestamp": time.time()})
                                 continue
                             # vector; no miner sends it).
@@ -23391,7 +25958,16 @@ class MicroCoreNode:
                             # quietly and do not try to reply on
                             # a dead transport.
                             if isinstance(e, (ConnectionResetError, BrokenPipeError)) or "Cannot write to closing transport" in str(e):
-                                logger.debug(f"[WS] Reply to disconnected miner dropped: {e}")
+                                # R50 (noise-7): first drop per connection
+                                # logs; repeats are counted in the session
+                                # and summarised once at close (below).
+                                _ws_sess = self.ws_sessions.get(ws)
+                                if _ws_sess is None:
+                                    logger.debug(f"[WS] Reply to disconnected miner dropped: {e}")
+                                else:
+                                    _ws_sess["reply_drop_n"] = _ws_sess.get("reply_drop_n", 0) + 1
+                                    if _ws_sess["reply_drop_n"] == 1:
+                                        logger.debug(f"[WS] Reply to disconnected miner dropped: {e}")
                             else:
                                 if not self._shutdown_flag:
                                     logger.error(f"[WS] Handler error: {e}", exc_info=True)
@@ -23410,15 +25986,32 @@ class MicroCoreNode:
                     logger.error(f"[WS] Connection error: {e}")
             finally:
                 _sess = self.ws_sessions.pop(ws, None)
+                # R50 (noise-7): one summary line for the drops counted
+                # on this connection (see the reply-drop handler above).
+                if _sess and _sess.get("reply_drop_n", 0) > 1:
+                    logger.debug(f"[WS] Reply to disconnected miner dropped x{_sess['reply_drop_n']} on this connection (closed)")
                 if _sess:
                     for _t in _sess.get("tasks", set()):
                         if not _t.done():
                             _t.cancel()
                 if ws.closed and not self._shutdown_flag:
-                    logger.info(f"[WS] Connection closed: code={ws.close_code}")
+                    _ws_age = ""
+                    _ws_mid = ""
+                    if _sess is not None:
+                        _ws_mid = str(_sess.get("miner_id") or miner_id or "")
+                        _ws_ca = _sess.get("connected_at")
+                        if _ws_ca is not None:
+                            _ws_age = f" lifetime={time.monotonic() - _ws_ca:.0f}s"
+                    _ws_reg = " registering" if (_ws_mid and _ws_mid in self._registering_miners) else ""
+                    logger.info(f"[WS] Connection closed: code={ws.close_code}{_ws_age} miner={_ws_mid or '-'}{_ws_reg}")
                 if miner_id and self.miner_websockets.get(miner_id) is ws:
                     del self.miner_websockets[miner_id]
                     self._miner_maze_sent.discard(miner_id)
+                # R44: clear the in-flight registration marker
+                # for this socket (guarded by ws identity).
+                _m = self._registering_miners.get(miner_id)
+                if _m is not None and _m[1] is ws:
+                    self._registering_miners.pop(miner_id, None)
             return ws
 
         async def p2p_ws_handler(request):
@@ -24504,6 +27097,80 @@ class MicroCoreNode:
             {"name": "API", "runner": runner_api, "site": _site_api,
              "host": _rpc_bind, "port": api_port, "path": "/health", "fails": 0},
         ]
+        # R48 FIX 3: CPython gh-109564 - closing an asyncio.Server
+        # after a connection was accepted but before its transport
+        # was created makes Server._attach() assert (_sockets is
+        # None). The watchdog's own rebind is the closer: it calls
+        # old.stop() -> Server.close() while an accept that
+        # completed in the same loop iteration is still queued, so
+        # the queued accept callback asserts, the R44 handler fires
+        # the probe-now event, and the watchdog rebinds again -
+        # one assert cascades into rebinds of both listeners. The
+        # R44 sleep(0) cannot prevent this: it runs AFTER close(),
+        # so it only lets the already-queued callback assert
+        # sooner. Upstream fixed this in GH-160851 (3.14/3.15) by
+        # dropping such a connection quietly instead of attaching
+        # it. This node runs 3.12, which has no fix, so guard
+        # _attach / _detach here instead: an attach on a closed
+        # server is skipped and its later detach is skipped too
+        # (skip-token accounting keeps _active_count exact, so
+        # wait_closed() still fires at the right time). The
+        # connection is served once by the old app and closes
+        # normally. On a fixed Python the guard never triggers;
+        # on the normal path (server open) both methods delegate
+        # unchanged. Installed once per process (class patch
+        # covers the WS / API servers and the P2P server alike).
+        if not getattr(asyncio.base_events.Server, "_munex_gh109564_guard", False):
+            _orig_attach = asyncio.base_events.Server._attach
+            _orig_detach = asyncio.base_events.Server._detach
+            def _munex_attach(_srv):
+                if _srv._sockets is None:
+                    _srv._munex_skipped_attaches = getattr(_srv, "_munex_skipped_attaches", 0) + 1
+                    logger.debug("[LISTENER] gh-109564: attach skipped on closed server")
+                    return
+                _orig_attach(_srv)
+            def _munex_detach(_srv):
+                if getattr(_srv, "_munex_skipped_attaches", 0) > 0:
+                    _srv._munex_skipped_attaches -= 1
+                    return
+                _orig_detach(_srv)
+            asyncio.base_events.Server._attach = _munex_attach
+            asyncio.base_events.Server._detach = _munex_detach
+            asyncio.base_events.Server._munex_gh109564_guard = True
+        # R44: watch for the CPython Proactor _attach AssertionError
+        # (gh-109564) that kills a listener's accept loop. The
+        # handler cannot tell which listener died, so it only forces
+        # an immediate watchdog probe cycle; the probe decides per
+        # listener. Every other exception goes to the previous handler.
+        self._listener_probe_now = asyncio.Event()
+        _r44_loop = asyncio.get_running_loop()
+        _r44_prev_handler = _r44_loop.get_exception_handler()
+        def _r44_exception_handler(_loop, _context):
+            try:
+                _exc = _context.get("exception")
+                if isinstance(_exc, AssertionError):
+                    _tb = getattr(_exc, "__traceback__", None)
+                    _is_attach = False
+                    while _tb is not None:
+                        _frame = _tb.tb_frame
+                        if _frame.f_code.co_filename.endswith("base_events.py") and _frame.f_code.co_name == "_attach":
+                            _is_attach = True
+                            break
+                        _tb = _tb.tb_next
+                    if _is_attach:
+                        logger.error("[LISTENER] _attach AssertionError detected - forcing immediate probe cycle")
+                        _loop.default_exception_handler(_context)
+                        _ev = getattr(self, "_listener_probe_now", None)
+                        if _ev is not None:
+                            _ev.set()
+                        return
+                if _r44_prev_handler is not None:
+                    _r44_prev_handler(_loop, _context)
+                else:
+                    _loop.default_exception_handler(_context)
+            except Exception:
+                pass
+        _r44_loop.set_exception_handler(_r44_exception_handler)
         self._listener_watchdog_task = asyncio.create_task(self._listener_watchdog(_sites))
 
         try:
@@ -24545,6 +27212,95 @@ class MicroCoreNode:
             rl = RateLimiter(max_requests=1200, window_seconds=60)
             self.miner_rate_limiters[miner_id] = rl
         return await rl.is_allowed(miner_id)
+
+    async def _finish_registration(self, ws, miner_id, session):
+        # R44: post-"registered" work runs as a background task so
+        # the socket's message loop keeps processing pings while
+        # maze generation runs (last_ping refreshes during
+        # generation). Tracked in the session task set, so it is
+        # cancelled on socket close. CancelledError propagates:
+        # the existing `except Exception` does not catch it.
+        # WSREG-MAZEINIT-1: start/done bracket. R50 showed a
+        # registration with only "Reactivated existing miner" and
+        # then nothing - no maze-init completion, no error line.
+        # With this, every in-flight registration has a start line
+        # and every completion / failure / cancellation a done line.
+        _fr_t0 = time.monotonic()
+        logger.info(f"[WS] MAZE_INIT start for {miner_id[:16]} maze={str(session.get('maze_id') or '')[:16]}")
+        try:
+            row = await self.consensus._load_or_create_maze(miner_id, session.get("maze_id"))
+            if row is None:
+                await ws.send_json({"type": "error", "message": "Maze already in use by another miner"})
+                return
+            loop = asyncio.get_event_loop()
+            # R43: pool-first via _ensure_maze_cached (cache
+            # hit returns at once; a cold maze generates in
+            # the process pool, not the GIL-bound thread
+            # pool), so a registering miner is not parked
+            # behind generation work.
+            sparse_maze = await self.consensus._ensure_maze_cached(
+                row["seed"], row["size"], int(row["walldensityppm"]), int(row["turbulenceppm"])
+            )
+            maze = sparse_to_dense(sparse_maze)
+            maze_id_init = row.get("maze_id") or miner_id
+            sealed_init = self.consensus._sealed_walls.get(maze_id_init, set())
+            for sx, sy, sz in sealed_init:
+                if 0 <= sz < row["size"] and 0 <= sy < row["size"] and 0 <= sx < row["size"]:
+                    maze[sz][sy][sx] = 1
+            start = (row["posx"], row["posy"], row["posz"])
+            goal = (row["goalx"], row["goaly"], row["goalz"])
+            maze_id = row.get("maze_id") or miner_id
+            ghost = self.consensus._ghost_tuple(row)
+            sealed = self.consensus._sealed_walls.get(maze_id)
+            await ws.send_json({
+                "type": "maze_init",
+                "maze": {"open": dense_to_open_list(maze), "size": row["size"]},
+                "size": row["size"],
+                "start": list(start),
+                "goal": list(goal),
+                "maze_root": row["mazeroot"],
+                "block_id": self.height,
+                "difficulty": 1.0,
+                "max_path_length": 10**9,
+                "step_interval": 0.0,
+                "required_knowledge": 10,
+                "ghost": list(ghost) if ghost else None,
+                "sealed_walls": [list(w) for w in sealed] if sealed else [],
+                "growthcount": int(row["growthcount"]),
+                "movenonce": int(row["movenonce"]),
+            })
+            self._miner_maze_sent.add(miner_id)
+            # R50-LOTTERY-1: gossip the new registration to peers
+            # so every node's lottery can see this miner before it
+            # ever wins (attestations only travel in sealed blocks,
+            # so without this gossip a miner is invisible until its
+            # first win -- which it can never get on another node).
+            try:
+                await self._r50_send_reg(miner_id)
+            except Exception:
+                pass
+        except Exception as e:
+            # R43: a dead peer is routine churn, not an
+            # error. Log transport failures at DEBUG (same
+            # as the registration guard) and do not attempt
+            # an error reply on the dead socket. Genuine maze
+            # failures still log ERROR with traceback.
+            if isinstance(e, (ConnectionResetError, BrokenPipeError)) or "Cannot write to closing transport" in str(e):
+                logger.debug(f"[WS] MAZE_INIT send failed, transport closing for {miner_id}: {e}")
+            else:
+                logger.error(f"[WS] MAZE_INIT ERROR for {miner_id}: {e}", exc_info=True)
+                try:
+                    await ws.send_json({"type": "error", "message": f"maze_init: {e}"})
+                except Exception:
+                    pass
+        finally:
+            logger.info(f"[WS] MAZE_INIT done for {miner_id[:16]} in {time.monotonic() - _fr_t0:.1f}s sent={miner_id in self._miner_maze_sent}")
+            # R44: clear the in-flight registration marker for
+            # this socket (guarded by ws identity). Runs on
+            # success, failure, and cancellation alike.
+            _m = self._registering_miners.get(miner_id)
+            if _m is not None and _m[1] is ws:
+                self._registering_miners.pop(miner_id, None)
 
     async def _handle_ws_message(self, ws, data: dict, client_ip: str):
         session = self.ws_sessions.get(ws)
@@ -24646,6 +27402,11 @@ class MicroCoreNode:
                 timestamp = data.get("timestamp", int(time.time()))
                 block_signing_pub = data.get("block_signing_pub")
                 takeover_sig = data.get("takeover_sig")
+                # FIX 6 (R48): remember last_ping before register_miner
+                # refreshes it - a rejected reconnect must not re-arm
+                # the cleanup timer (restored below on R15 rejection).
+                _prev_row = await self.miner_repo.get(miner_id)
+                _prev_ping = _prev_row.get('last_ping') if _prev_row else None
                 ok = await self.register_miner(miner_id, wallet, pub_key, sig, timestamp, block_signing_pub, takeover_sig)
                 if ok:
                     # R15: a live connection already holds this miner_id
@@ -24654,9 +27415,30 @@ class MicroCoreNode:
                     # clear error so the miner retries with a distinct
                     # id. A closed socket is a dead reconnect, allow it.
                     _live = self.miner_websockets.get(miner_id)
-                    if _live is not None and _live is not ws and not _live.closed and miner_id in self._miner_maze_sent:
-                        await ws.send_json({"type": "registration_failed", "error": f"miner_id already connected from another device - use --miner-id {miner_id.rsplit('_', 1)[0] if miner_id.rsplit('_', 1)[-1].isdigit() else miner_id}_2 for a second miner on this wallet"})
-                        return
+                    if _live is not None and _live is not ws and self._miner_id_held_live(miner_id, _live):
+                        # FIX 6 (R48): the old socket may be dead - the
+                        # miner's own connection dropped and its CLOSE is
+                        # still unprocessed, or the transport already
+                        # closed. ws.closed alone cannot tell (it only
+                        # flips when the old handler reads the close).
+                        # Probe it: only a socket proven dead is
+                        # released; a live one still rejects below (R15).
+                        if not await self._supersede_same_maze_ws(miner_id, data.get("maze_id") or block_signing_pub, ws) and not await self._release_dead_miner_ws(miner_id, _live):
+                            # FIX 6 (R48): still live - reject (R15), but
+                            # restore the last_ping register_miner just
+                            # refreshed, or every rejected reconnect
+                            # re-arms the 60 s cleanup timer and the stale
+                            # socket is never reaped while the miner keeps
+                            # retrying. The restored value is the old
+                            # socket's genuine last activity, so
+                            # cleanup_miners can now fire on schedule.
+                            if _prev_ping is not None:
+                                _cur_row = await self.miner_repo.get(miner_id)
+                                if _cur_row is not None:
+                                    _cur_row['last_ping'] = _prev_ping
+                                    await self.miner_repo.update(_cur_row)
+                            await ws.send_json({"type": "registration_failed", "error": f"miner_id already connected from another device - use --miner-id {miner_id.rsplit('_', 1)[0] if miner_id.rsplit('_', 1)[-1].isdigit() else miner_id}_2 for a second miner on this wallet"})
+                            return
                     challenge = self.memory_mgr.generate_challenge(miner_id)
                     session["challenge_sent"] = True
                     session["miner_id"] = miner_id
@@ -24696,57 +27478,33 @@ class MicroCoreNode:
                 # race where two miners pass register while the first is
                 # still doing the memory challenge).
                 _live = self.miner_websockets.get(miner_id)
-                if _live is not None and _live is not ws and not _live.closed and miner_id in self._miner_maze_sent:
-                    await ws.send_json({"type": "registration_failed", "error": f"miner_id already connected from another device - use --miner-id {miner_id.rsplit('_', 1)[0] if miner_id.rsplit('_', 1)[-1].isdigit() else miner_id}_2 for a second miner on this wallet"})
-                    return
+                if _live is not None and _live is not ws and self._miner_id_held_live(miner_id, _live):
+                    # FIX 6 (R48): same stale-socket probe as register -
+                    # release the old socket if proven dead, reject
+                    # only if it is genuinely live (R15).
+                    if not await self._supersede_same_maze_ws(miner_id, session.get("maze_id"), ws) and not await self._release_dead_miner_ws(miner_id, _live):
+                        await ws.send_json({"type": "registration_failed", "error": f"miner_id already connected from another device - use --miner-id {miner_id.rsplit('_', 1)[0] if miner_id.rsplit('_', 1)[-1].isdigit() else miner_id}_2 for a second miner on this wallet"})
+                        return
                 session["authenticated"] = True
                 session["challenge_verified"] = True
+                # R44: close a previous socket still held for this
+                # miner_id. The R15 check above already rejected a
+                # live miner with maze sent or mid-registration,
+                # so this only ever
+                # closes a socket that never completed registration.
+                _old_ws = self.miner_websockets.get(miner_id)
+                if _old_ws is not None and _old_ws is not ws:
+                    try:
+                        await _old_ws.close(code=1000, message=b"superseded")
+                    except Exception:
+                        pass
                 self.miner_websockets[miner_id] = ws
                 self._next_block_time = min(self._next_block_time, time.time() + 0.3)
                 await ws.send_json({"type": "registered", "confirmed_balance": 0})
-                try:
-                    row = await self.consensus._load_or_create_maze(miner_id, session.get("maze_id"))
-                    if row is None:
-                        await ws.send_json({"type": "error", "message": "Maze already in use by another miner"})
-                        return
-                    loop = asyncio.get_event_loop()
-                    sparse_maze = await loop.run_in_executor(
-                        self.consensus._move_executor,
-                        self.consensus._generate_deterministic_maze,
-                        row["seed"], row["size"], int(row["walldensityppm"]), int(row["turbulenceppm"]), self.height
-                    )
-                    maze = sparse_to_dense(sparse_maze)
-                    maze_id_init = row.get("maze_id") or miner_id
-                    sealed_init = self.consensus._sealed_walls.get(maze_id_init, set())
-                    for sx, sy, sz in sealed_init:
-                        if 0 <= sz < row["size"] and 0 <= sy < row["size"] and 0 <= sx < row["size"]:
-                            maze[sz][sy][sx] = 1
-                    start = (row["posx"], row["posy"], row["posz"])
-                    goal = (row["goalx"], row["goaly"], row["goalz"])
-                    maze_id = row.get("maze_id") or miner_id
-                    ghost = self.consensus._ghost_tuple(row)
-                    sealed = self.consensus._sealed_walls.get(maze_id)
-                    await ws.send_json({
-                        "type": "maze_init",
-                        "maze": maze,
-                        "size": row["size"],
-                        "start": list(start),
-                        "goal": list(goal),
-                        "maze_root": row["mazeroot"],
-                        "block_id": self.height,
-                        "difficulty": 1.0,
-                        "max_path_length": 10**9,
-                        "step_interval": 0.0,
-                        "required_knowledge": 10,
-                        "ghost": list(ghost) if ghost else None,
-                        "sealed_walls": [list(w) for w in sealed] if sealed else [],
-                        "growthcount": int(row["growthcount"]),
-                        "movenonce": int(row["movenonce"]),
-                    })
-                    self._miner_maze_sent.add(miner_id)
-                except Exception as e:
-                    logger.error(f"[WS] MAZE_INIT ERROR for {miner_id}: {e}", exc_info=True)
-                    await ws.send_json({"type": "error", "message": f"maze_init: {e}"})
+                # R44: registration in flight - cleanup_miners must
+                # not deactivate this miner while maze generation runs.
+                self._registering_miners[miner_id] = (time.monotonic(), ws)
+                _finish = asyncio.create_task(self._finish_registration(ws, miner_id, session)); session["tasks"].add(_finish); _finish.add_done_callback(session["tasks"].discard)
             else:
                 await ws.send_json({"type": "registration_failed", "error": "Challenge failed"})
 
@@ -24856,12 +27614,10 @@ class MicroCoreNode:
                                     row = await self.maze_repo.get_for_miner(miner_id, maze_id)
                                     if row:
                                         loop = asyncio.get_event_loop()
-                                        sparse_maze = await loop.run_in_executor(
-                                            self.consensus._move_executor,
-                                            self.consensus._generate_deterministic_maze,
+                                        # WSREG-FIX-1: pool-first (see site 1).
+                                        sparse_maze = await self.consensus._ensure_maze_cached(
                                             row["seed"], row["size"],
-                                            int(row["walldensityppm"]), int(row["turbulenceppm"]), self.height
-                                        )
+                                            int(row["walldensityppm"]), int(row["turbulenceppm"]))
                                         ack["maze"] = sparse_to_dense(sparse_maze)
                                         ack["size"] = row["size"]
                                         ack["start"] = [row["posx"], row["posy"], row["posz"]]
@@ -24895,11 +27651,40 @@ class MicroCoreNode:
                                     "pos_hist": [[int(v) for v in p] for p in self.consensus._pos_history.get(maze_id, [])],
                                     "oscillating": maze_id in self.consensus._oscillating_mazes,
                                 }
+                                # R50-LOTTERY-1: attach the latest
+                                # unsealed catch record for the maze's
+                                # current size, so a peer that missed
+                                # the catching move can still prove
+                                # the size (the row alone proves the
+                                # maze geometry, not the growth). The
+                                # record is validated by the receiver
+                                # with Check-A discipline and accepted
+                                # only from the known host peer.
+                                try:
+                                    _g_catch = None
+                                    if _post_row is not None:
+                                        for _pu in reversed(list(self.consensus._pending_maze_updates or [])):
+                                            if not isinstance(_pu, dict):
+                                                continue
+                                            if str(_pu.get("maze_id") or _pu.get("miner_id") or "") != str(maze_id):
+                                                continue
+                                            if _valid_maze_size(_pu.get("new_size")) == int(_post_row.get("size", 0) or 0) and _pu.get("caught_at_nonce") is not None:
+                                                _g_catch = dict(_pu)
+                                                break
+                                    if _g_catch is not None:
+                                        _gossip["catch"] = _g_catch
+                                except Exception:
+                                    pass
                                 await self.p2p.broadcast_message(MSG_NEW_MOVE, json.dumps(_gossip).encode())
                             except Exception as _ge:
                                 logger.debug(f"[WS] move-gossip broadcast failed: {_ge}")
                     except Exception as e:
-                        logger.error(f"[WS] maze_move task error: {e}", exc_info=True)
+                        # R43: a dead peer is routine churn, not an
+                        # error. Log transport failures at DEBUG.
+                        if isinstance(e, (ConnectionResetError, BrokenPipeError)) or "Cannot write to closing transport" in str(e):
+                            logger.debug(f"[WS] maze_move task send failed, transport closing: {e}")
+                        else:
+                            logger.error(f"[WS] maze_move task error: {e}", exc_info=True)
                         if not ws.closed:
                             try:
                                 await ws.send_json({"type": "error", "message": f"Internal error: {str(e)}"})
@@ -24939,8 +27724,15 @@ class MicroCoreNode:
                 session.setdefault("tasks", set()).add(_t)
                 _t.add_done_callback(lambda _: session.get("tasks", set()).discard(_t))
             except Exception as e:
-                logger.error(f"[WS] maze_move error: {e}", exc_info=True)
-                await ws.send_json({"type": "error", "message": f"Internal error: {str(e)}"})
+                # R43: a dead peer is routine churn, not an error.
+                if isinstance(e, (ConnectionResetError, BrokenPipeError)) or "Cannot write to closing transport" in str(e):
+                    logger.debug(f"[WS] maze_move send failed, transport closing: {e}")
+                else:
+                    logger.error(f"[WS] maze_move error: {e}", exc_info=True)
+                    try:
+                        await ws.send_json({"type": "error", "message": f"Internal error: {str(e)}"})
+                    except Exception:
+                        pass
 
         elif msg_type == "wall_hit_solve":
             miner_id = data.get("miner_id")
@@ -24991,11 +27783,10 @@ class MicroCoreNode:
                                 gsize = int(row["size"])
                                 msx, msy, msz = int(row["posx"]), int(row["posy"]), int(row["posz"])
                                 loop = asyncio.get_event_loop()
-                                msparse = await loop.run_in_executor(
-                                    self.consensus._move_executor,
-                                    self.consensus._generate_deterministic_maze,
+                                # WSREG-FIX-1: pool-first (see site 1).
+                                msparse = await self.consensus._ensure_maze_cached(
                                     row["seed"], gsize, int(row["walldensityppm"]),
-                                    int(row["turbulenceppm"]), self.height)
+                                    int(row["turbulenceppm"]))
                                 mdense = sparse_to_dense(msparse)
                                 if gpos:
                                     if maze_id in self.consensus._oscillating_mazes:
@@ -25053,11 +27844,10 @@ class MicroCoreNode:
                                 reply["growthcount"] = int(row_data["growthcount"])
                                 sz = int(row_data["size"])
                                 loop = asyncio.get_event_loop()
-                                sp = await loop.run_in_executor(
-                                    self.consensus._move_executor,
-                                    self.consensus._generate_deterministic_maze,
+                                # WSREG-FIX-1: pool-first (see site 1).
+                                sp = await self.consensus._ensure_maze_cached(
                                     row_data["seed"], sz, int(row_data["walldensityppm"]),
-                                    int(row_data["turbulenceppm"]), self.height)
+                                    int(row_data["turbulenceppm"]))
                                 maze_arr = sparse_to_dense(sp)
                                 sealed_here = self.consensus._sealed_walls.get(maze_id, set())
                                 for wx, wy, wz in sealed_here:
@@ -25154,10 +27944,11 @@ class MicroCoreNode:
             if row:
                 size = row["size"]
                 loop = asyncio.get_event_loop()
-                sparse_maze = await loop.run_in_executor(
-                    self.consensus._move_executor,
-                    self.consensus._generate_deterministic_maze,
-                    row["seed"], size, int(row["walldensityppm"]), int(row["turbulenceppm"]), self.height
+                # R43: pool-first via _ensure_maze_cached (cache hit
+                # returns at once; a cold maze generates in the
+                # process pool, not the GIL-bound thread pool).
+                sparse_maze = await self.consensus._ensure_maze_cached(
+                    row["seed"], size, int(row["walldensityppm"]), int(row["turbulenceppm"])
                 )
                 # R30: re-read after the generation await. A move may
                 # have landed during the (up to 120 s cold) generation;
@@ -25173,10 +27964,8 @@ class MicroCoreNode:
                             or int(_fresh_row.get("walldensityppm", 0)) != int(row.get("walldensityppm", 0))
                             or int(_fresh_row.get("turbulenceppm", 0)) != int(row.get("turbulenceppm", 0))):
                         size = _fresh_row["size"]
-                        sparse_maze = await loop.run_in_executor(
-                            self.consensus._move_executor,
-                            self.consensus._generate_deterministic_maze,
-                            _fresh_row["seed"], size, int(_fresh_row["walldensityppm"]), int(_fresh_row["turbulenceppm"]), self.height
+                        sparse_maze = await self.consensus._ensure_maze_cached(
+                            _fresh_row["seed"], size, int(_fresh_row["walldensityppm"]), int(_fresh_row["turbulenceppm"])
                         )
                     row = _fresh_row
                 maze_array = sparse_to_dense(sparse_maze)
@@ -25202,7 +27991,7 @@ class MicroCoreNode:
                     "growthcount": row["growthcount"],
                     "walldensityppm": row["walldensityppm"],
                     "turbulenceppm": row["turbulenceppm"],
-                    "maze": maze_array,
+                    "maze": {"open": dense_to_open_list(maze_array), "size": size},
                     "ghost": list(self.consensus._ghost_tuple(row) or (0, 0, 0)),
                 }
             if not ws.closed:
@@ -25427,6 +28216,69 @@ class MicroCoreNode:
                     logger.debug(f"[WS] Received block_signed from {miner_id[:16]}")
                 else:
                     logger.warning(f"[WS] block_signed from {miner_id[:16]} with no pending future")
+                    # R50-LOTTERY-1: a late signature for a relayed
+                    # request (this node is the winner's host; the
+                    # producer was already told the 50 s window
+                    # passed) is forwarded to the producer, whose
+                    # own late path rescues it -- a slow foreign
+                    # signer keeps the FIX4 late rescue instead of
+                    # being refusal-slashed.
+                    try:
+                        _r50_late = self._r50_relay_late.pop((miner_id, int(signed_block.get("id", 0) or 0)), None)
+                        if _r50_late is not None:
+                            _rpeer = None
+                            for _p in list(self.p2p.peers.values()):
+                                if _p.address == _r50_late.get("peer_address"):
+                                    _rpeer = _p
+                                    break
+                            if _rpeer is not None:
+                                await self.p2p._send_message(_rpeer, MSG_SIGN_RESP, json.dumps({
+                                    "miner_id": miner_id, "block_id": signed_block.get("id"),
+                                    "signed_block": signed_block, "late": True,
+                                }, default=str).encode())
+                                logger.info(f"[R50-RELAY-LATE-1] forwarded late signature for {miner_id[:16]} block {signed_block.get('id')} to producer")
+                    except Exception:
+                        pass
+                    # R48-FIX4-LATE-2: a valid signature that arrived
+                    # after the 60 s wait. If the staged block for
+                    # this height is still held (not sealed, not
+                    # redrawn) and the signature validates against it
+                    # exactly as the live path checks it, keep it: the
+                    # next produce_block call seals it instead of
+                    # redrawing, and no refusal slash fires. Anything
+                    # else (no hold, sealed height, bad signature or
+                    # tampered fields) is dropped here, as before.
+                    _late_id = signed_block.get("id")
+                    try:
+                        _late_id_int = int(_late_id) if _late_id is not None else None
+                    except (TypeError, ValueError):
+                        _late_id_int = None
+                    _r48_hold = self._late_sign_hold.get(_late_id_int) if _late_id_int is not None else None
+                    _r48_ok = False
+                    if (_r48_hold is not None and _late_id_int == int(self.height)
+                            and miner_id == _r48_hold.get("winner_miner_id")):
+                        try:
+                            _r48_ub = _r48_hold["unsigned_block"]
+                            _r48_stripped = {k: v for k, v in signed_block.items() if k not in CONSENSUS_EXCLUDED_FIELDS}
+                            _r48_bh = hashlib.sha256(canonical_json_bytes(_r48_stripped)).hexdigest()
+                            _r48_cmp = ("id", "phash", "ts", "transactions", "state_root", "maze_updates", "maze_attestation", "reward_wallet", "reward", "winner", "miners", "slashes")
+                            _r48_tampered = any(signed_block.get(_fk) != _r48_ub.get(_fk) for _fk in _r48_cmp)
+                            _r48_ok = (
+                                signed_block.get("hash") == _r48_bh
+                                and signed_block.get("producer_pub") == str((_r48_ub.get("maze_attestation") or {}).get("maze_id", ""))
+                                and verify_signature_bytes(signed_block.get("producer_pub", ""), bytes.fromhex(_r48_bh), signed_block.get("signature", ""))
+                                and not _r48_tampered
+                                and int(signed_block.get("id", -1)) == int(_r48_ub.get("id", -2))
+                            )
+                        except Exception:
+                            _r48_ok = False
+                    if _r48_ok:
+                        # Snapshot check: the hold must still be the
+                        # same staged block (a redraw replaces it).
+                        if self._late_sign_hold.get(_late_id_int) is _r48_hold:
+                            self._late_signed_blocks[_late_id_int] = signed_block
+                            self._next_block_time = time.time()
+                            logger.info(f"[R48-FIX4-LATE] accepted late block_signed from {miner_id[:16]} for block {_late_id_int} — will seal on the next produce_block, no slash")
                     # LATE-SIGN-FORGIVE-1: the miner DID sign, just after the
                     # timeout. A late signature is not a refusal - drop any
                     # pending signing_refusal slash for this miner/block so a
