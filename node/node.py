@@ -1183,6 +1183,47 @@ _R48_POOL_WAIT_CAP_S = 300
 # 2-3 s, so a 2 s cap still lets a healthy pool win.
 _R52_SMALL_MAZE_POOL_CAP_S = 2
 _R52_SMALL_MAZE_MAX_SIZE = 20
+# R59: cap (seconds) on the last-resort in-process maze generation in
+# _ensure_maze_cached. Live 2026-12-02: the seed sealed 237->267, then
+# stopped 6+ hours with no error - the pool died (WinError 6) and the
+# unbounded in-process fallback never returned, so the production
+# loop waited forever inside produce_block. Worst legitimate
+# in-process generation observed is 219.9 s (size 27); 600 s is ~2.7x
+# that, headroom for larger mazes, and far below a silent stall.
+# On timeout the fallback raises TimeoutError (nothing cached) and
+# the caller fails the round loudly instead of hanging.
+_R59_INPROCESS_GEN_CAP_S = 600
+# R59: production-loop progress watchdog threshold (seconds). The
+# loop must make progress (seal, MISSED, or a loud logged skip) at
+# least this often. Worst legitimate iteration is ~1000 s (300 s
+# pool cap + 600 s fallback cap + 60 s signing wait); 1800 s is
+# above that and far below the 6-hour silent stall. Diagnostic
+# only - the watchdog never cancels or restarts the loop (a second
+# loop would double-seal; a mid-seal cancel leaks the producer
+# credit). It only logs a loud error so a stuck loop is never
+# silent again.
+_R59_LOOP_STALL_S = 1800
+# R60: pool-retry cooldown (seconds). When the maze pool has timed
+# out (wedged), _ensure_maze_cached skips the pool wait and goes
+# straight to the in-process fallback for this long, instead of
+# paying the full pool cap (300 s for a large maze) on every cold
+# generation while the pool is dead. Live 2026-12-03: the seed's
+# pool died (WinError 6) and every catch-generation paid 300 s on
+# the dead pool + ~220 s in-process, so the miner's moves stalled
+# ~520 s per catch (past its 240 s catch timeout, forcing
+# reconnects) while blocks kept sealing. 600 s skips the waste
+# but still retries a recovered pool. The wedge is cleared only
+# when the pool actually delivers a maze (see _ensure_maze_cached
+# and _get_maze_pool), so a rebuilt pool that dies again does not
+# re-arm the wait.
+_R60_POOL_RETRY_S = 600
+# R62: max concurrent RUNNING in-process fallback maze generations
+# (see _R62FallbackGate). The fallback is pure-Python GIL-bound
+# work; 1 keeps each generation at ~solo speed and leaves the
+# event loop most of the GIL. Throughput is unchanged (the GIL
+# is the limit); only per-generation latency and loop
+# responsiveness improve.
+_R62_FALLBACK_MAX_RUNNING = 1
 # R49 (fix 8b): slice (seconds) for the stale-aware pre-lock pre-warm
 # wait in _r49_prewarm_before_import. Between slices the waiter
 # re-checks whether the awaited batch went stale (snapshot landed
@@ -10508,12 +10549,139 @@ def _wall_keeps_connected_bits(open_wo_c, size, x, y, z, masks):
         frontier = nxt
     return False
 
+def _local_wall_keeps_connected(maze, size, x, y, z):
+    """R63 (FAST-DRAW): local 2-step articulation check on the dense maze.
+
+    Returns True only if walling the open cell (x, y, z) provably
+    keeps the maze connected, else None (cannot prove -> caller runs
+    the full bits BFS). The candidate's open neighbours are linked
+    when they share an open diagonal cell (a cell adjacent to both,
+    other than the candidate). If all open neighbours end up in one
+    component through such 2-step links, the candidate is not an
+    articulation point and the wall is safe. A cell with 0 open
+    neighbours returns None (the original code falls back to the
+    full is_connected check there); a cell with exactly 1 open
+    neighbour is a leaf -> True (same as the bits BFS). No RNG.
+    """
+    nbrs = []
+    if x > 0 and not maze[z][y][x - 1]:
+        nbrs.append(0)
+    if x < size - 1 and not maze[z][y][x + 1]:
+        nbrs.append(1)
+    if y > 0 and not maze[z][y - 1][x]:
+        nbrs.append(2)
+    if y < size - 1 and not maze[z][y + 1][x]:
+        nbrs.append(3)
+    if z > 0 and not maze[z - 1][y][x]:
+        nbrs.append(4)
+    if z < size - 1 and not maze[z + 1][y][x]:
+        nbrs.append(5)
+    if not nbrs:
+        return None
+    if len(nbrs) == 1:
+        return True
+    # unit vectors for the 6 directions, in nbrs order
+    vecs = ((-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1))
+    parent = list(range(len(nbrs)))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for i in range(len(nbrs)):
+        for j in range(i + 1, len(nbrs)):
+            ux, uy, uz = vecs[nbrs[i]]
+            vx, vy, vz = vecs[nbrs[j]]
+            # neighbours on the same axis are opposite: no shared diagonal
+            if ux == -vx and uy == -vy and uz == -vz:
+                continue
+            # the shared diagonal cell: candidate + u + v
+            dx, dy, dz = x + ux + vx, y + uy + vy, z + uz + vz
+            if 0 <= dx < size and 0 <= dy < size and 0 <= dz < size and not maze[dz][dy][dx]:
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    parent[ri] = rj
+    r0 = find(0)
+    if all(find(i) == r0 for i in range(len(nbrs))):
+        return True
+    return None
+
+def _wall_keeps_connected_bidir(open_wo_c, size, x, y, z, masks):
+    """R63 (FAST-DRAW): bidirectional version of _wall_keeps_connected_bits.
+
+    Same predicate (True iff every open neighbour of (x, y, z) is
+    reachable from the first open neighbour in the graph without the
+    candidate cell; False iff some neighbour is unreachable; None iff
+    no open neighbours), decided faster. Forward BFS from the first
+    open neighbour, backward BFS from each other open neighbour one
+    at a time, sharing the forward visited set across targets and
+    always expanding the smaller frontier. For a reachable target the
+    frontiers meet in the middle (radius halves); for an unreachable
+    target the smaller component empties first and we stop without
+    exploring the giant component. No RNG consumed.
+    """
+    c = (z * size + y) * size + x
+    nbrs = []
+    if x > 0 and (open_wo_c >> (c - 1)) & 1:
+        nbrs.append(c - 1)
+    if x < size - 1 and (open_wo_c >> (c + 1)) & 1:
+        nbrs.append(c + 1)
+    if y > 0 and (open_wo_c >> (c - size)) & 1:
+        nbrs.append(c - size)
+    if y < size - 1 and (open_wo_c >> (c + size)) & 1:
+        nbrs.append(c + size)
+    if z > 0 and (open_wo_c >> (c - size * size)) & 1:
+        nbrs.append(c - size * size)
+    if z < size - 1 and (open_wo_c >> (c + size * size)) & 1:
+        nbrs.append(c + size * size)
+    if not nbrs:
+        return None
+    if len(nbrs) == 1:
+        return True
+    not_x0, not_xmax, not_y0, not_ymax, not_z0, not_zmax = masks
+    sq = size * size
+
+    def expand(frontier, visited):
+        nxt = (((frontier << 1) & not_x0) | ((frontier >> 1) & not_xmax)
+               | ((frontier << size) & not_y0) | ((frontier >> size) & not_ymax)
+               | ((frontier << sq) & not_z0) | ((frontier >> sq) & not_zmax))
+        nxt &= open_wo_c
+        nxt &= ~visited
+        return nxt
+
+    fwd_visited = 1 << nbrs[0]
+    fwd_front = fwd_visited
+    for t in nbrs[1:]:
+        if (fwd_visited >> t) & 1:
+            continue
+        bwd_visited = 1 << t
+        bwd_front = bwd_visited
+        while True:
+            if fwd_visited & bwd_visited:
+                break  # frontiers met -> t reachable
+            if not fwd_front or not bwd_front:
+                return False  # a side exhausted with no meet -> unreachable
+            if fwd_front.bit_count() <= bwd_front.bit_count():
+                nxt = expand(fwd_front, fwd_visited)
+                fwd_visited |= nxt
+                fwd_front = nxt
+            else:
+                nxt = expand(bwd_front, bwd_visited)
+                bwd_visited |= nxt
+                bwd_front = nxt
+    return True
+
 def _generate_maze_pure(seed_hex: str, size: int, density_ppm: int, turb_ppm: int) -> SparseMaze:
     """R31 (F11): the pure maze-generation body of
     PoSWConsensus._generate_deterministic_maze, extracted verbatim
     (bit-identical). No self references; safe to run in a worker
     process. turb_ppm is part of the cache key but does not affect
-    the maze (kept for signature compatibility)."""
+    the maze (kept for signature compatibility).
+    R63 (FAST-DRAW): _r51_try_wall first tries a local 2-step
+    articulation pre-check, then the bidirectional bitset test;
+    output is bit-identical to R62."""
     _size = _valid_maze_size(size)
     if _size is None:
         raise ValueError(f"refusing to generate maze with invalid size {size!r}")
@@ -10592,19 +10760,22 @@ def _generate_maze_pure(seed_hex: str, size: int, density_ppm: int, turb_ppm: in
                     _r51_open_bits |= (1 << ((_r51_z * size + _r51_y) * size + _r51_x))
 
     def _r51_try_wall(x, y, z):
-        # Tentatively wall (x, y, z) in the dense maze and in the
-        # bitmask mirror, and run the R51 bitset articulation test
-        # (same predicate as _wall_keeps_connected, no RNG). On
-        # keep, the mirror keeps the wall (bit cleared) and the
-        # caller drops the running open count; on reject, the dense
-        # cell is restored and the mirror is untouched. The
-        # no-open-neighbour case falls back to the old function
-        # with the wall placed, exactly as before.
+        # R63 (FAST-DRAW, bit-identical): local 2-step articulation check
+        # on the dense maze. If the candidate's open neighbours are
+        # already connected via 2-step paths that avoid (x, y, z),
+        # walling it cannot disconnect the maze, so keep it without
+        # the bits BFS. Returns None when it cannot prove safety;
+        # then the original bits test runs unchanged below.
+        # The check consumes no RNG, so the stream is untouched.
         nonlocal _r51_open_bits
+        if _local_wall_keeps_connected(maze, size, x, y, z):
+            _r51_open_bits &= ~(1 << ((z * size + y) * size + x))
+            maze[z][y][x] = True
+            return True
         _r51_c = (z * size + y) * size + x
         maze[z][y][x] = True
         _r51_open_wo_c = _r51_open_bits & ~(1 << _r51_c)
-        _r51_r = _wall_keeps_connected_bits(_r51_open_wo_c, size, x, y, z, _r51_masks)
+        _r51_r = _wall_keeps_connected_bidir(_r51_open_wo_c, size, x, y, z, _r51_masks)
         if _r51_r is None:
             _r51_r = Maze3DGenerator._wall_keeps_connected(maze, size, x, y, z)
         if not _r51_r:
@@ -10664,6 +10835,68 @@ def _generate_maze_pure(seed_hex: str, size: int, density_ppm: int, turb_ppm: in
     sparse = dense_to_sparse(maze)
     return sparse
 
+class _R62FallbackGate:
+    """R62: serialize the GIL-bound in-process maze fallback.
+
+    _generate_deterministic_maze is pure-Python big-int work that
+    holds the GIL for its whole run. The fallback used to submit
+    every cold generation to the 16-thread _move_executor with no
+    bound and no priority, so K concurrent fallback generations
+    each took ~Kx solo time (measured size 30: 4x at K=4, 9x at
+    K=8) and a size-36 catch (~47 s solo) exceeded the 600 s R59
+    cap at K~13 - the live 2026-12-04 stall. The gate allows at
+    most _max fallback generations to RUN at once (1: each runs
+    at ~solo speed and the event loop keeps most of the GIL) and
+    orders waiters by priority: urgent (move / catch / register /
+    state-sync) waiters jump low-priority (verify / production)
+    waiters, FIFO within a level. The permit is handed to the
+    next waiter on release (not freed for a race), and a waiter
+    cancelled while queued removes itself - or, if already woken,
+    hands its permit on. All methods run in the event loop
+    thread; release() may be scheduled from an executor thread
+    via loop.call_soon_threadsafe (see _ensure_maze_cached).
+    Pure scheduling: the mazes generated are identical.
+    """
+
+    def __init__(self, max_running=1):
+        self._max = max(1, int(max_running))
+        self._running = 0
+        self._urgent = []
+        self._normal = []
+
+    async def acquire(self, urgent=False):
+        if self._running < self._max and not self._urgent and not self._normal:
+            self._running += 1
+            return
+        _ev = asyncio.Event()
+        _q = self._urgent if urgent else self._normal
+        _q.append(_ev)
+        try:
+            await _ev.wait()
+        except asyncio.CancelledError:
+            if _ev.is_set():
+                # Already woken: the permit was handed to us.
+                # Hand it on to the next waiter (or free it).
+                self.release()
+            else:
+                if _ev in _q:
+                    _q.remove(_ev)
+            raise
+        # Woken by release(): the permit was handed to us and
+        # _running already counts us.
+
+    def release(self):
+        for _q in (self._urgent, self._normal):
+            while _q:
+                _ev = _q.pop(0)
+                if not _ev.is_set():
+                    _ev.set()
+                    return
+        self._running -= 1
+        if self._running < 0:
+            self._running = 0
+
+
 def _maze_gen_worker(key):
     """R31 (F11): module-level worker for the maze pre-warm pool.
     Must be module-level (spawn pickles it by reference). Returns
@@ -10702,6 +10935,10 @@ class PoSWConsensus:
         # of rejecting them.
         self._move_queues: dict = {}
         self._move_executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="move")
+        # R62: priority gate for the GIL-bound in-process maze fallback
+        # (see _R62FallbackGate). At most one fallback generation runs at
+        # a time so each runs at ~solo speed; urgent callers jump the queue.
+        self._r62_fallback_gate = _R62FallbackGate(_R62_FALLBACK_MAX_RUNNING)
         self._watchdog_task = None
         self._height_last_advanced = time.time()
         self._catch_times = deque(maxlen=20)
@@ -11172,14 +11409,14 @@ class PoSWConsensus:
                 maze = self._maze_cache.get(_r34_k)
                 if maze is None:
                     maze = await self._ensure_maze_cached(
-                        row["seed"], size, int(row["walldensityppm"]), int(row["turbulenceppm"]))
+                        row["seed"], size, int(row["walldensityppm"]), int(row["turbulenceppm"]), urgent=True)
             else:
                 # R43: cache miss - pool-first (true parallelism)
                 # via _ensure_maze_cached, not the GIL-bound thread
                 # pool. Falls back to in-process generation only if
                 # the pool did not fill the cache.
                 maze = await self._ensure_maze_cached(
-                    row["seed"], size, int(row["walldensityppm"]), int(row["turbulenceppm"]))
+                    row["seed"], size, int(row["walldensityppm"]), int(row["turbulenceppm"]), urgent=True)
             _r34_dt = time.monotonic() - _r34_t0
             if _r34_dt > 1.0:
                 logger.info(f"[R34] per-move gen size={size} hit={_r34_hit} took {_r34_dt:.1f}s")
@@ -11301,7 +11538,7 @@ class PoSWConsensus:
                 # R43: pool-first via _ensure_maze_cached (true
                 # parallelism), not the GIL-bound thread pool.
                 new_maze = await self._ensure_maze_cached(
-                    new_params["seed"], new_params["size"], new_params["walldensityppm"], new_params["turbulenceppm"])
+                    new_params["seed"], new_params["size"], new_params["walldensityppm"], new_params["turbulenceppm"], urgent=True)
                 _r34_cdt = time.monotonic() - _r34_ct0
                 if _r34_cdt > 1.0:
                     logger.info(f"[R34] catch gen size={new_params['size']} hit={_r34_chit} took {_r34_cdt:.1f}s")
@@ -11608,7 +11845,7 @@ class PoSWConsensus:
         seed = eth_keccak(b"SHRINKGHOSTV2" + bytes.fromhex(row["mazeroot"]) + move_nonce.to_bytes(8, "big") + new_size.to_bytes(4, "big")).hex()
         # R43: pool-first via _ensure_maze_cached (true
         # parallelism), not the GIL-bound thread pool.
-        new_maze = await self._ensure_maze_cached(seed, new_size, new_density, new_turb)
+        new_maze = await self._ensure_maze_cached(seed, new_size, new_density, new_turb, urgent=True)
         root_seed = bytes.fromhex(seed)
         new_spawn = self._select_open_cell(new_maze, root_seed)
         new_goal = self._select_open_cell(new_maze, root_seed, exclude=new_spawn)
@@ -11740,7 +11977,11 @@ class PoSWConsensus:
             _r52_last = getattr(self, "_r52_last_pool_rebuild", None)
             if _r52_last is None or _r52_now - _r52_last >= 60.0:
                 self._r52_last_pool_rebuild = _r52_now
-                self._r52_pool_wedged = False
+                # R60: do NOT clear _r52_pool_wedged here. A rebuild
+                # (fresh workers) does not prove the pool healthy;
+                # only a delivery does (see _ensure_maze_cached).
+                # Clearing it on rebuild let an import-path prewarm
+                # re-arm the 300 s wait on a still-dead pool.
                 _r52_old = getattr(self, "_maze_pool", None)
                 if _r52_old is not None:
                     try:
@@ -11843,9 +12084,19 @@ class PoSWConsensus:
             _pool = self._get_maze_pool()
             _loop = asyncio.get_running_loop()
             try:
-                _results = await asyncio.gather(
+                _results = await asyncio.wait_for(asyncio.gather(
                     *[_loop.run_in_executor(_pool, _maze_gen_worker, _k) for _k in _mine],
-                    return_exceptions=True)
+                    return_exceptions=True), timeout=_R59_INPROCESS_GEN_CAP_S)
+            except asyncio.TimeoutError:
+                # R59: the pool never delivered (wedged pool) - the
+                # gather itself must not hang forever. Keys stay
+                # uncached; _ensure_maze_cached covers them (bounded
+                # pool wait + bounded in-process fallback). The
+                # per-result retry below is skipped for these keys
+                # (a TimeoutError result) - retrying in the same
+                # wedged pool would hang the same way.
+                logger.error(f"[R59] pre-warm gather timed out after {_R59_INPROCESS_GEN_CAP_S}s for {len(_mine)} key(s) - pool wedged, keys stay uncached")
+                _results = [TimeoutError("R59 pre-warm gather timeout") for _k in _mine]
             except asyncio.CancelledError:
                 _r37_resolve_mine()
                 raise
@@ -11857,6 +12108,13 @@ class PoSWConsensus:
                 # whenever the pool was rebuilt mid-pre-warm. Treat it
                 # as a failure (retry in pool) like any other error.
                 if isinstance(_r, BaseException):
+                    if isinstance(_r, asyncio.TimeoutError):
+                        # R59: the gather already timed out (pool wedged)
+                        # - retrying in the same pool would hang the
+                        # same way. Key stays uncached; _ensure_maze_cached
+                        # covers it (bounded pool wait + bounded fallback).
+                        logger.warning(f"[Verify] pre-warm failed for {_k}: {_r} — no pool retry (pool wedged, gather timed out)")
+                        continue
                     # R48 (F1): retry in the process pool, never
                     # in-process on the event loop: _generate_maze_pure
                     # is pure-Python CPU work (size 26: ~36 s warm in
@@ -11867,7 +12125,7 @@ class PoSWConsensus:
                     # _ensure_maze_cached still covers it.
                     logger.warning(f"[Verify] pre-warm failed for {_k}: {_r} — retrying in pool")
                     try:
-                        _key2, _sparse = await _loop.run_in_executor(_pool, _maze_gen_worker, _k)
+                        _key2, _sparse = await asyncio.wait_for(_loop.run_in_executor(_pool, _maze_gen_worker, _k), timeout=_R59_INPROCESS_GEN_CAP_S)
                     except Exception as _e2:
                         logger.warning(f"[Verify] pre-warm pool retry failed for {_k}: {_e2}")
                         continue
@@ -11906,7 +12164,7 @@ class PoSWConsensus:
                     if _k in self._maze_cache:
                         continue
                     try:
-                        _key2, _sparse = await _r48_loop2.run_in_executor(_r48_pool2, _maze_gen_worker, _k)
+                        _key2, _sparse = await asyncio.wait_for(_r48_loop2.run_in_executor(_r48_pool2, _maze_gen_worker, _k), timeout=_R59_INPROCESS_GEN_CAP_S)
                     except Exception as _e2:
                         logger.warning(f"[Verify] pre-warm pool retry failed for {_k}: {_e2}")
                         continue
@@ -11952,7 +12210,7 @@ class PoSWConsensus:
         if _exc is not None:
             logger.warning(f"[R37] background pre-warm failed ({_exc}) - verify will use the pool single-flight, then in-process")
 
-    async def _ensure_maze_cached(self, seed_hex, size, density_ppm, turb_ppm):
+    async def _ensure_maze_cached(self, seed_hex, size, density_ppm, turb_ppm, urgent=False):
         """R37 (F3): return the maze for a (seed, size, density, turb)
         key, generating it in the process pool - single-flight with
         the import-path pre-warm - when it is not cached yet. Falls
@@ -11969,11 +12227,27 @@ class PoSWConsensus:
         for the pool parallel time. The maze returned is
         bit-identical either way (deterministic _generate_maze_pure,
         same key); verify still recomputes every root and runs every
-        check - only the execution venue changes."""
+        check - only the execution venue changes.
+        R62: urgent=True (move / catch / register / state-sync callers)
+        jumps the in-process fallback gate queue ahead of low-priority
+        (verify / production) waiters; see _R62FallbackGate."""
         _key = (seed_hex, size, density_ppm, turb_ppm)
         _cached = self._maze_cache.get(_key)
         if _cached is not None:
             return _cached
+        # R60: the pool is known wedged (a previous generation timed
+        # out on it) and the retry cooldown has not expired - do not
+        # pay the pool cap again on a pool that already proved dead.
+        # Skip the pool waits below and go straight to the in-process
+        # fallback. The wedge is cleared only when the pool actually
+        # delivers a maze, so a rebuilt pool that dies again does not
+        # re-arm the wait; after the cooldown the pool is retried.
+        _r60_skip_pool = False
+        if getattr(self, "_r52_pool_wedged", False):
+            _r60_wedged_at = getattr(self, "_r52_pool_wedged_at", None)
+            if _r60_wedged_at is not None and (time.monotonic() - _r60_wedged_at) < _R60_POOL_RETRY_S:
+                logger.warning(f"[R60] pool wedged (age {time.monotonic() - _r60_wedged_at:.0f}s) - skipping pool wait for maze size={size} seed={str(seed_hex)[:16]}, in-process fallback directly")
+                _r60_skip_pool = True
         # R37 (F4): race the pool with a timeout. Run 5 proved the
         # unbounded wait fails: B2 stalled on block 521's one cold
         # maze (24, b2b13b0b...), the pool delivered it at 37.5 s,
@@ -12005,19 +12279,33 @@ class PoSWConsensus:
         # last-resort liveness path - it is no longer the routine
         # path. Maze bytes are identical either way (same pure
         # function, same key); only the venue changes.
-        _r37_task = asyncio.create_task(self._prewarm_mazes([_key]))
-        self._prewarm_tasks.add(_r37_task)
-        _r37_task.add_done_callback(self._prewarm_task_done)
         _r48_pool_timed_out = False
-        try:
-            await asyncio.wait_for(asyncio.shield(_r37_task), timeout=_R37_POOL_WAIT_S)
-        except asyncio.TimeoutError:
-            logger.warning(f"[R48] pool slow for maze size={_key[1]} seed={_key[0][:16]} - waited {_R37_POOL_WAIT_S}s, still waiting on pool (no duplicate in-process generation)")
-            _r48_pool_timed_out = True
-        except Exception as _r37_e:
-            logger.warning(f"[R37] pool wait failed for maze size={_key[1]} seed={_key[0][:16]} ({_r37_e}) - generating in-process")
+        if _r60_skip_pool:
+            # R60: pool skipped (see above) - no prewarm task, no
+            # pool wait. _r48_pool_timed_out stays False so the
+            # second-stage wait below is also skipped; control falls
+            # through to the in-process fallback. The cache re-check
+            # still runs (a concurrent generation may have filled it).
+            pass
+        else:
+            _r37_task = asyncio.create_task(self._prewarm_mazes([_key]))
+            self._prewarm_tasks.add(_r37_task)
+            _r37_task.add_done_callback(self._prewarm_task_done)
+            try:
+                await asyncio.wait_for(asyncio.shield(_r37_task), timeout=_R37_POOL_WAIT_S)
+            except asyncio.TimeoutError:
+                logger.warning(f"[R48] pool slow for maze size={_key[1]} seed={_key[0][:16]} - waited {_R37_POOL_WAIT_S}s, still waiting on pool (no duplicate in-process generation)")
+                _r48_pool_timed_out = True
+            except Exception as _r37_e:
+                logger.warning(f"[R37] pool wait failed for maze size={_key[1]} seed={_key[0][:16]} ({_r37_e}) - generating in-process")
         _cached = self._maze_cache.get(_key)
         if _cached is not None:
+            # R60: the pool delivered (we waited on it and the key
+            # landed) - it is healthy again, clear the wedge. The
+            # skip path never reaches here with a pool delivery
+            # (it skips the wait), so this only fires on a real one.
+            if not _r60_skip_pool:
+                self._r52_pool_wedged = False
             return _cached
         if _r48_pool_timed_out:
             # R48 (F1): second stage - keep waiting on the pool.
@@ -12038,13 +12326,78 @@ class PoSWConsensus:
                 logger.warning(f"[R37] pool wait failed for maze size={_key[1]} seed={_key[0][:16]} ({_r37_e2}) - generating in-process")
             _cached = self._maze_cache.get(_key)
             if _cached is not None:
+                # R60: the pool delivered on the second-stage wait -
+                # it is healthy again, clear the wedge.
+                self._r52_pool_wedged = False
                 return _cached
         logger.warning(f"[R50-STAGE-TIME] last-resort in-process maze generation for size={size} seed={str(seed_hex)[:16]} (pool did not deliver; runs GIL-bound in the move executor)")
         _loop = asyncio.get_running_loop()
         _r50_lr0 = time.monotonic()
-        _r50_lr = await _loop.run_in_executor(
-            self._move_executor, self._generate_deterministic_maze,
-            seed_hex, size, density_ppm, turb_ppm, self.node.height)
+        # R62: serialize the GIL-bound fallback through the priority
+        # gate (see _R62FallbackGate). The fallback runs pure-Python
+        # big-int work that holds the GIL; with 16 executor threads
+        # K concurrent fallback generations each take ~Kx solo time
+        # (measured size 30: 4x at K=4, 9x at K=8), so a size-36
+        # catch (~47 s solo) exceeded the 600 s R59 cap at K~13 and
+        # the miner's catch timeout at K~6 - the live 2026-12-04
+        # stall (miner stopped moving, reconnect loop, signed blocks
+        # mostly unconfirmed). At most one fallback generation RUNS
+        # at a time, so each runs at ~solo speed; urgent (move /
+        # catch / register / state-sync) callers jump the
+        # low-priority (verify / production) queue. The permit is
+        # released when the executor THREAD finishes (concurrent
+        # future done callback via call_soon_threadsafe), not when
+        # the waiter times out - a timed-out zombie still burns the
+        # GIL, so it keeps its permit until it is actually done.
+        # Same maze, same key, same result; only the scheduling
+        # changes. No consensus change, no check weakened, and the
+        # R59 600 s cap below is kept.
+        _r62_gate = getattr(self, "_r62_fallback_gate", None)
+        _r62_cf = None
+        _r62_released = [False]
+        def _r62_release_once():
+            # Runs in the event loop (call_soon_threadsafe from the
+            # executor thread, or directly on a failed submit).
+            # The submit-failed path and the done-callback path are
+            # mutually exclusive, so this fires exactly once.
+            if not _r62_released[0]:
+                _r62_released[0] = True
+                _r62_gate.release()
+        if _r62_gate is not None:
+            _r62_gw0 = time.monotonic()
+            await _r62_gate.acquire(urgent)
+            _r62_gw = time.monotonic() - _r62_gw0
+            if _r62_gw > 10.0:
+                logger.warning(f"[R62] fallback gate wait {_r62_gw:.1f}s (urgent={urgent}) for size={size} seed={str(seed_hex)[:16]}")
+        try:
+            _r62_cf = self._move_executor.submit(
+                self._generate_deterministic_maze,
+                seed_hex, size, density_ppm, turb_ppm, self.node.height)
+        except Exception:
+            # submit failed (executor shutting down): no thread will
+            # run, so release the permit here; the done callback
+            # below never fires for a failed submit.
+            if _r62_gate is not None:
+                _r62_release_once()
+            raise
+        if _r62_gate is not None:
+            _r62_cf.add_done_callback(
+                lambda _f: _loop.call_soon_threadsafe(_r62_release_once))
+        try:
+            _r50_lr = await asyncio.wait_for(
+                asyncio.wrap_future(_r62_cf),
+                timeout=_R59_INPROCESS_GEN_CAP_S)
+        except asyncio.TimeoutError:
+            # R59: the in-process fallback never returned (pool dead AND
+            # the executor thread stuck) - raise instead of hanging
+            # forever. Callers treat this as a round failure (the
+            # production loop logs it and continues; verify rejects
+            # the block). Nothing is cached on timeout. wait_for
+            # cancels only the asyncio wrapper, not the executor
+            # thread - the thread finishes in the background and
+            # its result is discarded; no corruption.
+            logger.error(f"[R59] in-process maze generation timed out after {_R59_INPROCESS_GEN_CAP_S}s for size={size} seed={str(seed_hex)[:16]} (pool dead AND fallback stuck) - maze NOT cached, caller will fail this round")
+            raise TimeoutError(f"R59: in-process maze generation timed out after {_R59_INPROCESS_GEN_CAP_S}s for size={size} seed={str(seed_hex)[:16]}")
         logger.warning(f"[R50-STAGE-TIME] last-resort in-process maze generation done size={size} seed={str(seed_hex)[:16]} took {time.monotonic() - _r50_lr0:.1f}s")
         # R52 (POOL-WEDGE-1): cache the fallback result. Before R52 the
         # fallback returned the maze without caching it, so a re-registering
@@ -12149,7 +12502,7 @@ class PoSWConsensus:
                     # in-process on the GIL-bound thread pool on
                     # every re-registration.
                     _maze_h = await self._ensure_maze_cached(
-                        row["seed"], _sz, int(row["walldensityppm"]), int(row["turbulenceppm"]))
+                        row["seed"], _sz, int(row["walldensityppm"]), int(row["turbulenceppm"]), urgent=True)
                     # Both cells must be open - otherwise the BFS from spawn
                     # can never reach goal ("No path to goal").
                     if _maze_h[_pz][_py][_px] or _maze_h[_gz][_gy][_gx]:
@@ -12162,7 +12515,7 @@ class PoSWConsensus:
                     # R44: pool-first via _ensure_maze_cached
                     # (same deterministic maze, bit-identical).
                     _maze_h = await self._ensure_maze_cached(
-                        row["seed"], _sz, int(row["walldensityppm"]), int(row["turbulenceppm"]))
+                        row["seed"], _sz, int(row["walldensityppm"]), int(row["turbulenceppm"]), urgent=True)
                     _seed_b = bytes.fromhex(row["seed"])
                     _new_spawn = self._select_spawn(
                         _maze_h, (_px, _py, _pz) if (_inb(_px) and _inb(_py) and _inb(_pz)) else None,
@@ -12195,7 +12548,7 @@ class PoSWConsensus:
         # 20-40 s, loop lag 5.7/6.4 s). Same deterministic maze
         # bytes via _ensure_maze_cached; no check skipped.
         maze = await self._ensure_maze_cached(
-            seed, MIN_MAZE_SIZE, MIN_WALL_DENSITY_PPM, 0)
+            seed, MIN_MAZE_SIZE, MIN_WALL_DENSITY_PPM, 0, urgent=True)
         root = self._calculate_maze_root(maze)
         spawn = self._select_spawn(maze, None, bytes.fromhex(seed))
         goal = self._select_open_cell(maze, bytes.fromhex(seed), exclude=spawn)
@@ -14265,10 +14618,22 @@ class PoSWConsensus:
                     idx = (idx + 1) % len(cycle_cells)
                     self._ghost_cycle_idx[mid] = idx
                     target = cycle_cells[idx]
-                gdx, gdy, gdz = self._bfs_next_step(maze_arr, sz, gpos, target)
+                # R62: ghost BFS off the event loop (see Edit 7 header).
+                gdx, gdy, gdz = await asyncio.get_running_loop().run_in_executor(
+                    self._move_executor, self._bfs_next_step, maze_arr, sz, gpos, target)
                 if gdx is not None:
                     gpos = (gpos[0]+gdx, gpos[1]+gdy, gpos[2]+gdz)
                     ghost_moved = True
+                    # R62: the miner may have moved while the BFS ran; re-read
+                    # its CURRENT position so the catch below is decided
+                    # against where the miner IS. Try-lock: if the per-maze
+                    # lock is held now, skip (R35 semantics, retried later).
+                    if self._lock_for(mid).locked():
+                        return False
+                    async with self._lock_for(mid):
+                        _r62_fresh = await self.maze_repo.get_for_miner(mz["minerid"], mid)
+                    if _r62_fresh is not None:
+                        miner_pos = (int(_r62_fresh["posx"]), int(_r62_fresh["posy"]), int(_r62_fresh["posz"]))
                 if gpos == miner_pos:
                     # R30: re-read under the per-maze lock,
                     # release it across the cold generation
@@ -14304,11 +14669,23 @@ class PoSWConsensus:
                         ghost_caught = True
                         ghost_moved = False
         else:
-            gdx, gdy, gdz = self._bfs_next_step(maze_arr, sz, gpos, miner_pos)
+            # R62: ghost BFS off the event loop (see Edit 7 header).
+            gdx, gdy, gdz = await asyncio.get_running_loop().run_in_executor(
+                self._move_executor, self._bfs_next_step, maze_arr, sz, gpos, miner_pos)
             if gdx is not None:
                 new_gpos = (gpos[0]+gdx, gpos[1]+gdy, gpos[2]+gdz)
                 gpos = new_gpos
                 ghost_moved = True
+                # R62: the miner may have moved while the BFS ran; re-read
+                # its CURRENT position so the catch below is decided
+                # against where the miner IS. Try-lock: if the per-maze
+                # lock is held now, skip (R35 semantics, retried later).
+                if self._lock_for(mid).locked():
+                    return False
+                async with self._lock_for(mid):
+                    _r62_fresh = await self.maze_repo.get_for_miner(mz["minerid"], mid)
+                if _r62_fresh is not None:
+                    miner_pos = (int(_r62_fresh["posx"]), int(_r62_fresh["posy"]), int(_r62_fresh["posz"]))
                 if new_gpos == miner_pos:
                     # R30: re-read under the per-maze lock,
                     # release it across the cold generation
@@ -14394,7 +14771,7 @@ class PoSWConsensus:
             # WSREG-FIX-1: pool-first (see site 1).
             maze_arr = await self._ensure_maze_cached(
                 base["seed"], base_size, int(base["walldensityppm"]),
-                int(base["turbulenceppm"]))
+                int(base["turbulenceppm"]), urgent=True)
             async with self._lock_for(mid):
                 _fresh = await self.maze_repo.get_for_miner(miner_id, mid)
             if _fresh is None:
@@ -14556,6 +14933,32 @@ class PoSWConsensus:
             if _r50_gap > 6.0:
                 logger.warning(f"[R50-LOOP-WATCHDOG] event loop stalled {_r50_gap:.1f}s (1s sleep took {_r50_gap:.1f}s)")
 
+    async def _r59_loop_progress_watchdog(self):
+        """R59: production-loop PROGRESS watchdog (diagnostic only).
+        The live 2026-12-02 stall's worst property was its silence:
+        the loop waited 6+ hours inside produce_block with no error,
+        no MISSED, only LOOPLAG 0.00s lines. This watchdog sleeps
+        60 s at a time; if producing is enabled and the loop has
+        made no progress (no completed iteration) for longer than
+        _R59_LOOP_STALL_S, it logs a loud error with the height and
+        resets the baseline (at most one line per threshold).
+        It NEVER cancels or restarts the loop: a second loop would
+        double-seal, and a mid-seal cancel leaks the producer
+        credit. It only makes a stuck loop loud. Exits on shutdown."""
+        while not self.node._shutdown_flag:
+            await asyncio.sleep(60)
+            if not self.node._producing_enabled:
+                self._r59_last_loop_progress = time.monotonic()
+                continue
+            _last = getattr(self, "_r59_last_loop_progress", None)
+            if _last is None:
+                self._r59_last_loop_progress = time.monotonic()
+                continue
+            _gap = time.monotonic() - _last
+            if _gap > _R59_LOOP_STALL_S:
+                logger.error(f"[R59] production loop made no progress for {_gap:.0f}s (height {self.node.height}) - the loop is stuck inside produce_block; the maze timeout should have fired, this is a different hang")
+                self._r59_last_loop_progress = time.monotonic()
+
     async def production_loop(self):
         last_height_broadcast = 0
         _drift_warned = False
@@ -14563,7 +14966,12 @@ class PoSWConsensus:
         # first real generation hits warm workers (see _warm_maze_pool).
         asyncio.create_task(self._warm_maze_pool())
         asyncio.create_task(self._r50_loop_watchdog())
+        # R59: progress marker + watchdog (diagnostic only, never
+        # cancels/restarts the loop - see _r59_loop_progress_watchdog).
+        self._r59_last_loop_progress = time.monotonic()
+        asyncio.create_task(self._r59_loop_progress_watchdog())
         while not self.node._shutdown_flag:
+            self._r59_last_loop_progress = time.monotonic()
             try:
                 if not self.node._producing_enabled:
                     await asyncio.sleep(10)
@@ -20940,7 +21348,7 @@ class MicroCoreNode:
 
         return True
 
-    async def verify_block_proof(self, block: dict, _att_base: dict = None, _maze_base: dict = None, _branch=None, _proven_base: dict = None, _snap_att: dict = None) -> bool:
+    async def verify_block_proof(self, block: dict, _att_base: dict = None, _maze_base: dict = None, _branch=None, _proven_base: dict = None, _snap_att: dict = None, _allow_equivocation: bool = False) -> bool:
         """Verify PoSW block proof – replay maze_updates, verify lottery, validate signature,
         re-execute transactions, and check timestamp.
         R9-branch-replay (I-R8-09): _branch is an optional shared context
@@ -20949,7 +21357,11 @@ class MicroCoreNode:
         isolation (single-block behavior, unchanged).
         WORK-PROOF-2: _proven_base is the branch-scoped proven-update-size
         map for reorg pre-verification; when supplied, _proven_update_size
-        never falls back to height-only database lookups."""
+        never falls back to height-only database lookups.
+        R58: _allow_equivocation is set ONLY by the reorg pre-verify path
+        (after the weight gate has passed): the EQUIVOCATION is still
+        detected and logged, but it does not veto adoption of the heavier
+        chain. Every other caller keeps the veto."""
         if block.get('id') == 0:
             if _node_genesis_hash:
                 return block.get('phash') == '0' * 64 and block.get('hash') == _node_genesis_hash
@@ -21183,7 +21595,18 @@ class MicroCoreNode:
                     winner_miner, block.get('id', 0))
             if existing and existing.get('block_hash') != block_hash:
                 logger.error(f"[Verify] EQUIVOCATION: Miner {winner_miner[:16]} signed two different blocks at height {block.get('id')}: {existing.get('block_hash')[:16]} vs {block_hash[:16]}")
-                return False
+                if not _allow_equivocation:
+                    return False
+                # R58: equivocation is detected and logged above, but it
+                # must NOT veto adopting a heavier chain (Bitcoin /
+                # Ethereum: fork choice is by weight; punishment, if any,
+                # is separate). _allow_equivocation is set ONLY by the
+                # reorg pre-verify path, which runs only after the weight
+                # gate (their weight > our weight, or the hash tiebreak)
+                # has passed. Every other check in this function still
+                # runs unchanged, and the seal-path _slash_equivocation
+                # record is untouched.
+                logger.warning(f"[Verify] R58: equivocation does NOT veto reorg adoption of block {block.get('id')} - heavier chain wins")
 
         if winner:
             winner_miner = await self.miner_repo.get(winner)
@@ -21226,7 +21649,9 @@ class MicroCoreNode:
                     # - verify no longer generates in-process first.
                     test_maze = await self.consensus._ensure_maze_cached(
                         seed, new_size, new_density, new_turbulence)
-                    expected_root = self.consensus._calculate_maze_root(test_maze)
+                    # R62: maze-root keccak off the event loop (see Edit 8 header).
+                    expected_root = await asyncio.get_running_loop().run_in_executor(
+                        self.consensus._move_executor, self.consensus._calculate_maze_root, test_maze)
                     claimed_root = update.get("mazeroot", "")
                     if claimed_root and expected_root != claimed_root:
                         logger.warning(f"[Verify] Block {block['id']} maze root mismatch for {mid[:16]}")
@@ -21275,7 +21700,9 @@ class MicroCoreNode:
                     # R37 (F3): pool single-flight (see _ensure_maze_cached).
                     parent_maze = await self.consensus._ensure_maze_cached(
                         parent_seed, parent_size, parent_density, parent_turbulence)
-                    actual_parent_root = self.consensus._calculate_maze_root(parent_maze)
+                    # R62: maze-root keccak off the event loop (see Edit 8 header).
+                    actual_parent_root = await asyncio.get_running_loop().run_in_executor(
+                        self.consensus._move_executor, self.consensus._calculate_maze_root, parent_maze)
                     if parent_mazeroot and actual_parent_root != parent_mazeroot:
                         logger.warning(f"[Verify] Block {block['id']} parent maze root mismatch for {mid[:16]}")
                         return False
@@ -21361,7 +21788,9 @@ class MicroCoreNode:
                     # R37 (F3): pool single-flight (see _ensure_maze_cached).
                     _ptest = await self.consensus._ensure_maze_cached(
                         _pseed, _psz, _pdens, _pturb)
-                    _pexp = self.consensus._calculate_maze_root(_ptest)
+                    # R62: maze-root keccak off the event loop (see Edit 8 header).
+                    _pexp = await asyncio.get_running_loop().run_in_executor(
+                        self.consensus._move_executor, self.consensus._calculate_maze_root, _ptest)
                     _pclaim = _pe.get("mazeroot", "")
                     if _pclaim and _pexp != _pclaim:
                         logger.warning(f"[Verify] Block {block['id']} attestation_proof maze root mismatch — rejected")
@@ -21395,7 +21824,9 @@ class MicroCoreNode:
                     # R37 (F3): pool single-flight (see _ensure_maze_cached).
                     _pparent = await self.consensus._ensure_maze_cached(
                         _pps, _ppsz_v, _ppd, _ppt)
-                    _pactual = self.consensus._calculate_maze_root(_pparent)
+                    # R62: maze-root keccak off the event loop (see Edit 8 header).
+                    _pactual = await asyncio.get_running_loop().run_in_executor(
+                        self.consensus._move_executor, self.consensus._calculate_maze_root, _pparent)
                     if _ppm and _pactual != _ppm:
                         logger.warning(f"[Verify] Block {block['id']} attestation_proof parent maze root mismatch — rejected")
                         return False
@@ -21576,7 +22007,27 @@ class MicroCoreNode:
                         if not anchor_hash:
                             raise SVFReject("certificate missing anchor_block_hash")
                         anchor_block = await self.block_repo.get_by_id(end_height)
-                        if anchor_block is None or anchor_block.get('hash') != anchor_hash:
+                        _anchor_hash = anchor_block.get('hash') if anchor_block else None
+                        if _anchor_hash is None:
+                            # R61: the anchor block may have been pruned. The
+                            # prune floor only protects epochs with no
+                            # certificate stored yet, and a snapshot-synced
+                            # follower's evidence for a past epoch is
+                            # incomplete, so the anchor can be pruned while
+                            # a block carrying that epoch's certificate is
+                            # still being verified. The next block's phash
+                            # IS the anchor block's hash - the chain commits
+                            # to the parent hash - so verify the anchor
+                            # against it. The rule is unchanged: the anchor
+                            # hash must match the canonical block hash at
+                            # end_height; only the source of that canonical
+                            # hash changes when the anchor block itself is
+                            # gone. If the next block is also pruned, the
+                            # check still fails (fail closed).
+                            _next_block = await self.block_repo.get_by_id(end_height + 1)
+                            if _next_block is not None:
+                                _anchor_hash = _next_block.get('phash')
+                        if _anchor_hash != anchor_hash:
                             raise SVFReject(
                                 f"certificate anchor hash {anchor_hash[:16]}... "
                                 f"does not match canonical block hash at height {end_height}"
@@ -23287,7 +23738,7 @@ class MicroCoreNode:
             logger.warning(f"[Reorg] ancestor balance seeding failed ({_bse}); pre-verify may use live tip balances")
         for b in sorted(new_blocks, key=lambda x: x['id']):
             if b['id'] > common_height:
-                if not await self.verify_block_proof(b, _att_base, _maze_base, _branch_ctx, _proven_base):
+                if not await self.verify_block_proof(b, _att_base, _maze_base, _branch_ctx, _proven_base, _allow_equivocation=True):
                     logger.error(f"[Reorg] Block {b.get('id')} failed verification before reorg adoption; aborting reorg")
                     return False
                 try:
@@ -27239,7 +27690,7 @@ class MicroCoreNode:
             # pool), so a registering miner is not parked
             # behind generation work.
             sparse_maze = await self.consensus._ensure_maze_cached(
-                row["seed"], row["size"], int(row["walldensityppm"]), int(row["turbulenceppm"])
+                row["seed"], row["size"], int(row["walldensityppm"]), int(row["turbulenceppm"]), urgent=True
             )
             maze = sparse_to_dense(sparse_maze)
             maze_id_init = row.get("maze_id") or miner_id
@@ -27259,6 +27710,11 @@ class MicroCoreNode:
                 "start": list(start),
                 "goal": list(goal),
                 "maze_root": row["mazeroot"],
+                # R63: seed/density/turb so the miner can generate
+                # this maze locally (verified vs maze_root).
+                "seed_hex": row["seed"],
+                "density_ppm": int(row["walldensityppm"]),
+                "turb_ppm": int(row["turbulenceppm"]),
                 "block_id": self.height,
                 "difficulty": 1.0,
                 "max_path_length": 10**9,
@@ -27617,8 +28073,14 @@ class MicroCoreNode:
                                         # WSREG-FIX-1: pool-first (see site 1).
                                         sparse_maze = await self.consensus._ensure_maze_cached(
                                             row["seed"], row["size"],
-                                            int(row["walldensityppm"]), int(row["turbulenceppm"]))
+                                            int(row["walldensityppm"]), int(row["turbulenceppm"]), urgent=True)
                                         ack["maze"] = sparse_to_dense(sparse_maze)
+                                        # R63: root/seed/density/turb so the
+                                        # miner can generate this grown maze locally.
+                                        ack["maze_root"] = row["mazeroot"]
+                                        ack["seed_hex"] = row["seed"]
+                                        ack["density_ppm"] = int(row["walldensityppm"])
+                                        ack["turb_ppm"] = int(row["turbulenceppm"])
                                         ack["size"] = row["size"]
                                         ack["start"] = [row["posx"], row["posy"], row["posz"]]
                                         ack["goal"] = [row["goalx"], row["goaly"], row["goalz"]]
@@ -27786,7 +28248,7 @@ class MicroCoreNode:
                                 # WSREG-FIX-1: pool-first (see site 1).
                                 msparse = await self.consensus._ensure_maze_cached(
                                     row["seed"], gsize, int(row["walldensityppm"]),
-                                    int(row["turbulenceppm"]))
+                                    int(row["turbulenceppm"]), urgent=True)
                                 mdense = sparse_to_dense(msparse)
                                 if gpos:
                                     if maze_id in self.consensus._oscillating_mazes:
@@ -27847,7 +28309,7 @@ class MicroCoreNode:
                                 # WSREG-FIX-1: pool-first (see site 1).
                                 sp = await self.consensus._ensure_maze_cached(
                                     row_data["seed"], sz, int(row_data["walldensityppm"]),
-                                    int(row_data["turbulenceppm"]))
+                                    int(row_data["turbulenceppm"]), urgent=True)
                                 maze_arr = sparse_to_dense(sp)
                                 sealed_here = self.consensus._sealed_walls.get(maze_id, set())
                                 for wx, wy, wz in sealed_here:
@@ -27920,6 +28382,17 @@ class MicroCoreNode:
             await self.consensus.lottery_repo.put_reveal(target_height, miner_id, secret)
             await ws.send_json({"type": "lottery_reveal_ack", "accepted": True})
 
+        elif msg_type == "miner_drawing":
+            # R63: a miner signals it is drawing (generating) its maze
+            # and its current maze is frozen. Logged only. Lottery
+            # eligibility is NOT changed here (the freeze rule is not
+            # enforced in this build).
+            try:
+                _drawing = bool(data.get("drawing"))
+                _dsize = data.get("size")
+                logger.info(f"[LOCAL-GEN] miner_drawing miner={data.get('miner_id')} size={_dsize} drawing={_drawing}")
+            except Exception:
+                pass
         elif msg_type == "get_maze_state":
             miner_id = data.get("miner_id")
             maze_id = data.get("maze_id") or miner_id
@@ -27948,7 +28421,7 @@ class MicroCoreNode:
                 # returns at once; a cold maze generates in the
                 # process pool, not the GIL-bound thread pool).
                 sparse_maze = await self.consensus._ensure_maze_cached(
-                    row["seed"], size, int(row["walldensityppm"]), int(row["turbulenceppm"])
+                    row["seed"], size, int(row["walldensityppm"]), int(row["turbulenceppm"]), urgent=True
                 )
                 # R30: re-read after the generation await. A move may
                 # have landed during the (up to 120 s cold) generation;
@@ -27965,7 +28438,7 @@ class MicroCoreNode:
                             or int(_fresh_row.get("turbulenceppm", 0)) != int(row.get("turbulenceppm", 0))):
                         size = _fresh_row["size"]
                         sparse_maze = await self.consensus._ensure_maze_cached(
-                            _fresh_row["seed"], size, int(_fresh_row["walldensityppm"]), int(_fresh_row["turbulenceppm"])
+                            _fresh_row["seed"], size, int(_fresh_row["walldensityppm"]), int(_fresh_row["turbulenceppm"]), urgent=True
                         )
                     row = _fresh_row
                 maze_array = sparse_to_dense(sparse_maze)
@@ -27991,6 +28464,9 @@ class MicroCoreNode:
                     "growthcount": row["growthcount"],
                     "walldensityppm": row["walldensityppm"],
                     "turbulenceppm": row["turbulenceppm"],
+                    # R63: seed so the miner can generate the grown
+                    # maze locally (verified vs mazeroot).
+                    "seed_hex": row["seed"],
                     "maze": {"open": dense_to_open_list(maze_array), "size": size},
                     "ghost": list(self.consensus._ghost_tuple(row) or (0, 0, 0)),
                 }
