@@ -554,6 +554,40 @@ SHRINK_INTERVAL = 100
 SHRINK_INTERVAL_SEC = 3600
 ACTIVE_MINER_WINDOW_BLOCKS = 5  # consensus constant: eligible if active in last K blocks
 
+# R64 (Xaver, 2026-12-13): ghost speed scales with maze size and miner
+# experience, so large mazes face real shrink pressure instead of
+# ballooning into the 40s, while small mazes stay escapable so new
+# miners can grow and earn. Deterministic: a pure function of row
+# state (size, growthcount); steps owed accrue per miner move made
+# (movenonce delta), never from wall-clock time, so a faster miner
+# faces a proportionally faster ghost and tick timing/coalescing
+# cannot change the total. Values are average ghost steps per miner
+# move in half-steps (2 = 1.0 step/move), capped at 4.0 steps/move
+# so the ghost never becomes instantly unbeatable; shrink is -1 per
+# catch with ghost reset, so large mazes oscillate around an
+# equilibrium size instead of dying. Simulation with the node's own
+# maze generation and an optimal BFS miner: baseline 1 step/move
+# catch rate falls to 1-2/8 by size 24-28 and maze size balloons
+# 6 -> 35 in 71 solve/catch rounds; this schedule holds majority
+# catch pressure from size 15 up and equilibrates around size 15
+# (range 11-20 over 90 rounds; see R64 report).
+def _r64_ghost_avg_half_steps(size: int, growthcount: int) -> int:
+    if size <= 14:
+        half = 2
+    elif size <= 19:
+        half = 3
+    elif size <= 26:
+        half = 4
+    elif size <= 35:
+        half = 5
+    elif size <= 45:
+        half = 6
+    else:
+        half = 8
+    if growthcount >= 25 and size >= 15:
+        half += 1
+    return min(half, 8)
+
 LOTTERY_SCALE = int(CONFIG['consensus'].get('lottery_scale', 1 << 249))
 SLOT_TIMEOUT = int(CONFIG['consensus'].get('slot_timeout', 30))
 
@@ -10986,6 +11020,7 @@ class PoSWConsensus:
         # R27: movenonce at which the ghost last stepped, per maze.
         # The ghost steps only when the miner steps (1:1 coupling).
         self._ghost_step_nonce: Dict[str, int] = {}
+        self._r64_ghost_acc2: Dict[str, int] = {}
         # R31 (F9): in-flight tick restart tasks, per maze. A ghost
         # catch schedules the (cold, 16-174 s) maze regeneration as
         # a background task so production_loop never pauses on it.
@@ -11437,12 +11472,17 @@ class PoSWConsensus:
                 self._pending_pow[maze_id] = (wall_seed, difficulty, time.time())
                 ghost_pos = self._ghost_tuple(row)
                 if ghost_pos:
-                    gdx, gdy, gdz = self._bfs_next_step(maze, size, ghost_pos, (sx, sy, sz))
-                    if gdx is not None:
-                        new_gpos = (ghost_pos[0]+gdx, ghost_pos[1]+gdy, ghost_pos[2]+gdz)
+                    # R64: wall hit owes the ghost its scheduled
+                    # steps for one move (size/experience scaled).
+                    _r64_steps = self._r64_ghost_steps_peek(maze_id, size, int(row.get("growthcount", 0) or 0), 1)
+                    self._r64_ghost_steps_commit(maze_id, size, int(row.get("growthcount", 0) or 0), 1)
+                    _r64_path = self._bfs_path(maze, size, ghost_pos, (sx, sy, sz))
+                    if _r64_path and _r64_steps > 0:
+                        _r64_adv = _r64_path[:_r64_steps]
+                        new_gpos = _r64_adv[-1]
                         self._set_ghost(row, new_gpos)
                         await self.maze_repo.upsert({**dict(row), "updatedat": int(time.time())})
-                        if new_gpos == (sx, sy, sz):
+                        if (sx, sy, sz) in _r64_adv:
                             _r31_rt = self._restart_tasks.get(maze_id)
                             if _r31_rt is not None and not _r31_rt.done():
                                 # R31 (F9): a tick restart is already in
@@ -11832,6 +11872,57 @@ class PoSWConsensus:
                 q.append(((nx, ny, nz), step))
         return None, None, None
 
+    def _bfs_path(self, maze, size, src, dst):
+        """R64: BFS shortest path src->dst as the list of cells after
+        src ([] if src == dst, None if unreachable). Same neighbour
+        order and wall test as _bfs_next_step, so path[0] always
+        equals the _bfs_next_step result; the ghost advances along
+        this one path for all steps it is owed instead of re-running
+        BFS per step."""
+        if src == dst:
+            return []
+        prev = {src: None}
+        q = deque([src])
+        while q:
+            cx, cy, cz = q.popleft()
+            for ddx, ddy, ddz in DIRS_3D.values():
+                n = (cx+ddx, cy+ddy, cz+ddz)
+                if n in prev:
+                    continue
+                if not (0 <= n[0] < size and 0 <= n[1] < size and 0 <= n[2] < size):
+                    continue
+                if maze[n[2]][n[1]][n[0]]:
+                    continue
+                prev[n] = (cx, cy, cz)
+                if n == dst:
+                    path = []
+                    cur = n
+                    while cur != src:
+                        path.append(cur)
+                        cur = prev[cur]
+                    path.reverse()
+                    return path
+                q.append(n)
+        return None
+
+    def _r64_ghost_steps_peek(self, mid, size, growthcount, delta_moves):
+        """R64: ghost steps owed for delta_moves miner moves, without
+        consuming the half-step accumulator (commit separately once
+        the step is actually applied, so lock-held skips retry with
+        the same total owed). Capped per event so a long signing
+        wait cannot queue an unbounded burst."""
+        if size <= MIN_MAZE_SIZE or delta_moves <= 0:
+            return 0
+        acc2 = self._r64_ghost_acc2.get(mid, 0) + _r64_ghost_avg_half_steps(size, growthcount) * int(delta_moves)
+        return min(acc2 // 2, 16)
+
+    def _r64_ghost_steps_commit(self, mid, size, growthcount, delta_moves):
+        if size <= MIN_MAZE_SIZE or delta_moves <= 0:
+            return
+        acc2 = self._r64_ghost_acc2.get(mid, 0) + _r64_ghost_avg_half_steps(size, growthcount) * int(delta_moves)
+        self._r64_ghost_acc2[mid] = acc2 % 2
+
+
     async def _restart_position(self, row, maze_id, miner_id, current_size):
         """Ghost caught miner — shrink maze by 1 (floor MIN_MAZE_SIZE), relocate to random open cell."""
         new_size = max(MIN_MAZE_SIZE, current_size - 1)
@@ -11859,6 +11950,7 @@ class PoSWConsensus:
         self._ghost_frozen_target.pop(maze_id, None)
         self._ghost_cycle.pop(maze_id, None)
         self._ghost_cycle_idx.pop(maze_id, None)
+        self._r64_ghost_acc2.pop(maze_id, None)
         logger.info(f"[GHOST SHRINK] Miner {miner_id[:16]} caught → size {current_size}→{new_size}, relocated to {new_spawn}")
         return {
             "size": new_size,
@@ -13654,55 +13746,54 @@ class PoSWConsensus:
                     logger.warning(f"[R48-FIX4-REFUSAL] Miner {_r48_hold_miner[:16]} never signed block {block_id} after delivery — slashing for signing refusal")
                     await self._slash_signing_refusal(_r48_hold_miner)
             # stranded receipts/balance/contract side effects whenever the
+            # R64 (Xaver, 2026-12-13): only ONLINE + ACTIVE mining
+            # mazes are lottery candidates. A maze must be size > 5,
+            # its miner online (connected to this node, or a foreign
+            # miner whose host peer is currently live), and active:
+            # moved within the last ACTIVE_MINER_WINDOW_BLOCKS blocks.
+            # lastactiveheight is set only by accepted moves (host)
+            # and signed-move gossip (foreign rows: snapshot merge +
+            # replay), never by winning, so an idle-but-connected
+            # miner drops out after the window even if it kept
+            # winning, and an offline attested maze no longer
+            # dilutes the draw. A brand-new connected moving miner
+            # with no attestation is included and can earn its first
+            # MCX. Online means a live connection, not uptime-ping
+            # freshness: moves themselves prove liveness, and a
+            # ping-timing race must never exclude an actively moving
+            # miner; a dead socket that stops moving drops out via
+            # the activity window within 5 blocks. Candidate sizes
+            # are live row sizes (LOTTERY-CURRENT-SIZE-1 preserved).
+            # Producer policy: verify does not enforce eligibility,
+            # so a cheating producer could still include idle mazes;
+            # enforcement would be a separate consensus change.
             candidate_rows = []
             _seen = set()
-            all_atts = await self.maze_attestation_repo.get_all()
-            if not all_atts:
-                logger.info(f"[IDEA5-ELECT-BOOTSTRAP-1] no chain attestations yet for block {block_id}")
-            # LOTTERY-CURRENT-SIZE-1: the lottery must use the CURRENT maze
-            # size, not the attestation s last_size. That value is only
-            # rewritten when the maze wins a block, so it goes stale as the
-            # maze grows or shrinks via a ghost catch - the lottery number
-            # then sits frozen at the old size. Look up the live row first.
-            _live_sizes = {}
-            try:
-                for _r in (await self.maze_repo.get_all() or []):
-                    _live_sizes[str(_r.get("maze_id", ""))] = int(_r.get("size", 0))
-            except Exception:
-                _live_sizes = {}
-            for _att in (all_atts or []):
-                _mid = str(_att.get("maze_id", ""))
-                _size = int(_live_sizes.get(_mid, 0) or _att.get("last_size", 0))
-                if _mid:
-                    _seen.add(_mid)
-                if _size > MIN_MAZE_SIZE:
-                    candidate_rows.append({"maze_id": _mid, "size": _size})
-            for _mid in list(self.node.miner_websockets):
-                for _row in (await self.maze_repo.get_by_miner_id(_mid) or []):
-                    if str(_row.get("maze_id", "")) in _seen:
-                        continue
-                    if int(_row.get("size", 0)) > MIN_MAZE_SIZE:
-                        candidate_rows.append(_row)
-                        _seen.add(str(_row.get("maze_id", "")))
-            # R50-LOTTERY-1: foreign miners hosted on peer nodes
-            # contribute their mazes when their host is currently
-            # connected. Their rows are maintained by MSG_MAZE_REG
-            # + signed-move replay (same validation discipline as
-            # the sealed-block path); a maze whose host is gone is
-            # not eligible, so a stale foreign row can never win.
-            # Weights, draw math, the size > 5 floor and the
-            # missed-round rule are unchanged.
+            _r64_cutoff = max(0, block_id - ACTIVE_MINER_WINDOW_BLOCKS)
+            _r64_online = set(self.node.miner_websockets.keys())
             for _fmid in list(self.node._r50_foreign_miners):
-                if self.node._r50_foreign_host_peer(_fmid) is None:
+                if self.node._r50_foreign_host_peer(_fmid) is not None:
+                    _r64_online.add(_fmid)
+            _r64_excl_offline = 0
+            _r64_excl_idle = 0
+            for _row in (await self.maze_repo.get_all() or []):
+                _mid = str(_row.get("maze_id", "") or "")
+                if not _mid or _mid in _seen:
                     continue
-                for _frow in (await self.maze_repo.get_by_miner_id(_fmid) or []):
-                    if str(_frow.get("maze_id", "")) in _seen:
-                        continue
-                    if int(_frow.get("size", 0)) > MIN_MAZE_SIZE:
-                        candidate_rows.append(_frow)
-                        _seen.add(str(_frow.get("maze_id", "")))
-            # was processed (host-local), and foreign miners never get a
-            candidate_rows = [r for r in candidate_rows if str(r.get("maze_id", ""))]
+                _sz = _row.get("size")
+                if _sz is None or int(_sz) <= MIN_MAZE_SIZE:
+                    continue
+                if str(_row.get("minerid", "") or "") not in _r64_online:
+                    _r64_excl_offline += 1
+                    continue
+                _lah = _row.get("lastactiveheight")
+                _lah = -1000000 if _lah is None else int(_lah)
+                if _lah < _r64_cutoff:
+                    _r64_excl_idle += 1
+                    continue
+                candidate_rows.append(_row)
+                _seen.add(_mid)
+            logger.info(f"[R64-ELIG] block {block_id}: {len(candidate_rows)} online+active candidate(s), excluded offline={_r64_excl_offline} idle={_r64_excl_idle} (active cutoff height {_r64_cutoff})")
             if candidate_rows:
                 total_size = sum(int(r["size"]) for r in candidate_rows)
                 avg_size = total_size / len(candidate_rows)
@@ -14556,7 +14647,7 @@ class PoSWConsensus:
         await self.block_repo.mark_finalized(block_id)
         logger.info(f"[PoSW] Finality checkpoint at block {block_id} (epoch {self.epoch})")
 
-    async def _ghost_step_apply(self, mz, maze_arr):
+    async def _ghost_step_apply(self, mz, maze_arr, delta_moves=1):
         """R34 (b) / R35 (N1): apply one ghost step for maze row mz using the
         already-generated maze_arr. Shared by the tick path (cache
         hit) and the background step task (cold generation). The body
@@ -14596,6 +14687,12 @@ class PoSWConsensus:
             return False
         ghost_moved = False
         ghost_caught = False
+        # R64: steps owed for the moves since the ghost last stepped
+        # (size/experience schedule). Peek only; the accumulator is
+        # committed at the end once the step is applied, so a
+        # lock-held skip below retries with the same total owed.
+        _r64_gc = int(mz.get("growthcount", 0) or 0)
+        _r64_steps = self._r64_ghost_steps_peek(mid, sz, _r64_gc, delta_moves)
         if mid in self._oscillating_mazes:
             if mid not in self._ghost_cycle:
                 cycle_cells = []
@@ -14618,12 +14715,30 @@ class PoSWConsensus:
                     idx = (idx + 1) % len(cycle_cells)
                     self._ghost_cycle_idx[mid] = idx
                     target = cycle_cells[idx]
-                # R62: ghost BFS off the event loop (see Edit 7 header).
-                gdx, gdy, gdz = await asyncio.get_running_loop().run_in_executor(
-                    self._move_executor, self._bfs_next_step, maze_arr, sz, gpos, target)
-                if gdx is not None:
-                    gpos = (gpos[0]+gdx, gpos[1]+gdy, gpos[2]+gdz)
+                # R64: advance every owed step toward the cycle
+                # target along BFS paths (R62: BFS off the event
+                # loop), switching targets as each is reached.
+                _r64_left = _r64_steps
+                _r64_adv = []
+                while _r64_left > 0:
+                    if gpos == target:
+                        idx = (idx + 1) % len(cycle_cells)
+                        self._ghost_cycle_idx[mid] = idx
+                        target = cycle_cells[idx]
+                        if gpos == target:
+                            break
+                    _r64_path = await asyncio.get_running_loop().run_in_executor(
+                        self._move_executor, self._bfs_path, maze_arr, sz, gpos, target)
+                    if not _r64_path:
+                        break
+                    _r64_take = _r64_path[:_r64_left]
+                    _r64_adv.extend(_r64_take)
+                    gpos = _r64_take[-1]
+                    _r64_left -= len(_r64_take)
                     ghost_moved = True
+                    if len(_r64_take) < len(_r64_path):
+                        break
+                if ghost_moved:
                     # R62: the miner may have moved while the BFS ran; re-read
                     # its CURRENT position so the catch below is decided
                     # against where the miner IS. Try-lock: if the per-maze
@@ -14634,7 +14749,7 @@ class PoSWConsensus:
                         _r62_fresh = await self.maze_repo.get_for_miner(mz["minerid"], mid)
                     if _r62_fresh is not None:
                         miner_pos = (int(_r62_fresh["posx"]), int(_r62_fresh["posy"]), int(_r62_fresh["posz"]))
-                if gpos == miner_pos:
+                if gpos == miner_pos or miner_pos in _r64_adv:
                     # R30: re-read under the per-maze lock,
                     # release it across the cold generation
                     # (holding it 16-120 s would block the
@@ -14669,11 +14784,13 @@ class PoSWConsensus:
                         ghost_caught = True
                         ghost_moved = False
         else:
-            # R62: ghost BFS off the event loop (see Edit 7 header).
-            gdx, gdy, gdz = await asyncio.get_running_loop().run_in_executor(
-                self._move_executor, self._bfs_next_step, maze_arr, sz, gpos, miner_pos)
-            if gdx is not None:
-                new_gpos = (gpos[0]+gdx, gpos[1]+gdy, gpos[2]+gdz)
+            # R64: advance every owed step toward the miner along
+            # one BFS shortest path (R62: BFS off the event loop).
+            _r64_path = await asyncio.get_running_loop().run_in_executor(
+                self._move_executor, self._bfs_path, maze_arr, sz, gpos, miner_pos)
+            if _r64_path and _r64_steps > 0:
+                _r64_adv = _r64_path[:_r64_steps]
+                new_gpos = _r64_adv[-1]
                 gpos = new_gpos
                 ghost_moved = True
                 # R62: the miner may have moved while the BFS ran; re-read
@@ -14686,7 +14803,7 @@ class PoSWConsensus:
                     _r62_fresh = await self.maze_repo.get_for_miner(mz["minerid"], mid)
                 if _r62_fresh is not None:
                     miner_pos = (int(_r62_fresh["posx"]), int(_r62_fresh["posy"]), int(_r62_fresh["posz"]))
-                if new_gpos == miner_pos:
+                if miner_pos in _r64_adv:
                     # R30: re-read under the per-maze lock,
                     # release it across the cold generation
                     # (holding it 16-120 s would block the
@@ -14741,6 +14858,7 @@ class PoSWConsensus:
         if self._ghost_step_lock_skips.get(mid, 0):
             _r35_sk = self._ghost_step_lock_skips.pop(mid)
             logger.info(f"[R35] ghost step applied for {mid[:16]} after {_r35_sk} lock skip(s)")
+        self._r64_ghost_steps_commit(mid, sz, _r64_gc, delta_moves)
         return True
     def _schedule_ghost_step(self, mid, miner_id, base, base_size, step_nonce):
         """R34 (b): schedule a background ghost step for one maze
@@ -14784,7 +14902,7 @@ class PoSWConsensus:
             # R35 (N1): consume the gate only when the step was
             # actually applied. On a lock-held skip the gate stays
             # and the next tick retries the step.
-            if await self._ghost_step_apply(_fresh, maze_arr):
+            if await self._ghost_step_apply(_fresh, maze_arr, max(1, step_nonce - self._ghost_step_nonce.get(mid, step_nonce - 1))):
                 self._ghost_step_nonce[mid] = int(_fresh.get("movenonce", step_nonce))
         except Exception as _e:
             logger.error(f"[R34] ghost step task failed for {mid[:16]}: {_e}", exc_info=True)
@@ -14894,7 +15012,7 @@ class PoSWConsensus:
                         # _ghost_step_apply returns False when it
                         # skipped on a held per-maze lock — the gate
                         # stays, and the next tick retries the step.
-                        if await self._ghost_step_apply(mz, maze_arr):
+                        if await self._ghost_step_apply(mz, maze_arr, max(1, _cur_nonce - _last_nonce)):
                             self._ghost_step_nonce[mid] = _cur_nonce
                     else:
                         # Ghost already on the miner: no step is owed.
