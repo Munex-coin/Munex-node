@@ -1161,6 +1161,20 @@ SNAPSHOT_INTERVAL = 10000
 SNAPSHOT_SYNC_THRESHOLD = 100
 SNAPSHOT_WINDOW = 100
 SNAPSHOT_RETRY_COOLDOWN = 60
+# R66: snapshot attempts are hard-bounded. The live 2026-12-14
+# fresh join (remote height 60) wedged in snapshot apply's
+# pre-warm (600 s pool cap) while the sync loop refused any
+# block sync at height 0, so local height stayed 0 for minutes
+# with only cooldown/already-in-progress spam. Policy now:
+# modest gaps (<= SNAPSHOT_SYNC_THRESHOLD, including height 0)
+# use sequential verified block sync directly; far-behind gaps
+# try snapshot first, but one attempt is capped end-to-end and
+# any failure/timeout/cooldown falls through to chunked block
+# sync instead of waiting forever. Verification is unchanged.
+SNAPSHOT_ATTEMPT_TIMEOUT = 240
+SNAPSHOT_PREWARM_TIMEOUT = 30
+SNAPSHOT_TIP_VERIFY_TIMEOUT = 90
+SNAPSHOT_HISTORY_TIMEOUT = 45
 # R37 (F4): pool-wait timeout (seconds) for _ensure_maze_cached.
 # Measured on this cell, not assumed. The run-5 blocking key
 # (size 24) costs 29.7 s of solo in-process generation (size 23:
@@ -12118,7 +12132,7 @@ class PoSWConsensus:
         except Exception as _e:
             logger.warning(f"[R48] maze pool warm-up failed ({_e}) - first real use still creates the pool lazily")
 
-    async def _prewarm_mazes(self, keys):
+    async def _prewarm_mazes(self, keys, timeout=None):
         """R31 (F11): generate the mazes verify will need,
         concurrently in the process pool, and put them in
         _maze_cache. Keys already cached are skipped.
@@ -12137,6 +12151,8 @@ class PoSWConsensus:
         _keys = [k for k in (keys or []) if k not in self._maze_cache]
         if not _keys:
             return
+        _r66_cap = float(timeout) if timeout else float(_R59_INPROCESS_GEN_CAP_S)
+        _r66_deadline = time.monotonic() + _r66_cap
         # R35 (N3): log entry (keys, sizes, whether the pool was
         # just created) and completion time — the R34 epoch stall
         # was a pre-warm under the import lock with no log line at
@@ -12178,7 +12194,7 @@ class PoSWConsensus:
             try:
                 _results = await asyncio.wait_for(asyncio.gather(
                     *[_loop.run_in_executor(_pool, _maze_gen_worker, _k) for _k in _mine],
-                    return_exceptions=True), timeout=_R59_INPROCESS_GEN_CAP_S)
+                    return_exceptions=True), timeout=_r66_cap)
             except asyncio.TimeoutError:
                 # R59: the pool never delivered (wedged pool) - the
                 # gather itself must not hang forever. Keys stay
@@ -12217,7 +12233,7 @@ class PoSWConsensus:
                     # _ensure_maze_cached still covers it.
                     logger.warning(f"[Verify] pre-warm failed for {_k}: {_r} — retrying in pool")
                     try:
-                        _key2, _sparse = await asyncio.wait_for(_loop.run_in_executor(_pool, _maze_gen_worker, _k), timeout=_R59_INPROCESS_GEN_CAP_S)
+                        _key2, _sparse = await asyncio.wait_for(_loop.run_in_executor(_pool, _maze_gen_worker, _k), timeout=max(1.0, _r66_deadline - time.monotonic()))
                     except Exception as _e2:
                         logger.warning(f"[Verify] pre-warm pool retry failed for {_k}: {_e2}")
                         continue
@@ -12256,7 +12272,7 @@ class PoSWConsensus:
                     if _k in self._maze_cache:
                         continue
                     try:
-                        _key2, _sparse = await asyncio.wait_for(_r48_loop2.run_in_executor(_r48_pool2, _maze_gen_worker, _k), timeout=_R59_INPROCESS_GEN_CAP_S)
+                        _key2, _sparse = await asyncio.wait_for(_r48_loop2.run_in_executor(_r48_pool2, _maze_gen_worker, _k), timeout=max(1.0, _r66_deadline - time.monotonic()))
                     except Exception as _e2:
                         logger.warning(f"[Verify] pre-warm pool retry failed for {_k}: {_e2}")
                         continue
@@ -12270,7 +12286,15 @@ class PoSWConsensus:
         # is generating.
         _r37_resolve_mine()
         if _futures:
-            await asyncio.gather(*_futures, return_exceptions=True)
+            # R66: waiting on another call's shared future is also
+            # bounded by this call's budget; the generating call
+            # keeps its own cap and still fills the cache.
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*_futures, return_exceptions=True),
+                    timeout=max(1.0, _r66_deadline - time.monotonic()))
+            except asyncio.TimeoutError:
+                logger.warning(f"[R66] pre-warm shared-future wait timed out after {_r66_cap:.0f}s for {len(_keys)} key(s) - proceeding, verify generates via _ensure_maze_cached")
         # R35 (N3): completion log (both the pool path and the
         # sequential-fallback path end here).
         logger.info(f"[R35] pre-warm done: {len(_keys)} key(s) took {time.monotonic() - _r35_t0:.1f}s")
@@ -15283,6 +15307,174 @@ def parse_ip_port(addr: str, default_port: int = 8081) -> Tuple[str, int]:
             return addr, default_port
     return addr, default_port
 
+def parse_node_endpoint(raw, default_port: int = 8081):
+    """R65: strict parse of the operator --node bootstrap endpoint.
+
+    Accepted: host, host:port, tcp://host, tcp://host:port, [ipv6],
+    [ipv6]:port, and a bare IPv6 literal (default port; use brackets
+    for a custom port). Returns (host, port, normalized) where
+    normalized is the bootstrap_nodes entry form (host:port, bracketed
+    for IPv6). Raises ValueError with an operator-readable message on
+    anything else; the caller fails fast before node startup.
+
+    ws:// / wss:// are rejected, not rewritten: that is the miner
+    WebSocket form (port 8080). Node P2P is raw TCP (port 8081), and
+    silently swapping the port would dial a service the operator did
+    not name.
+    """
+    s = str(raw if raw is not None else "").strip()
+    if not s:
+        raise ValueError("empty endpoint; expected host, host:port, or tcp://host[:port]")
+    if any(ch.isspace() for ch in s):
+        raise ValueError(f"endpoint {raw!r} contains whitespace; expected host, host:port, or tcp://host[:port]")
+    if "://" in s:
+        scheme, _, rest = s.partition("://")
+        scheme = scheme.lower()
+        if scheme in ("ws", "wss"):
+            _ws_host = rest.split("/")[0]
+            if _ws_host.startswith("[") and "]" in _ws_host:
+                _ws_host = _ws_host[:_ws_host.find("]") + 1]
+            elif ":" in _ws_host:
+                _ws_host = _ws_host.rsplit(":", 1)[0]
+            raise ValueError(
+                f"{scheme}:// is the miner WebSocket form (port 8080); node P2P is raw TCP. "
+                f"Use --node {_ws_host} or --node {_ws_host}:8081 for the node's P2P port")
+        if scheme != "tcp":
+            raise ValueError(f"unsupported scheme {scheme!r}; expected host, host:port, or tcp://host[:port]")
+        s = rest
+        if not s:
+            raise ValueError("empty endpoint after tcp://; expected tcp://host[:port]")
+    if "/" in s:
+        raise ValueError(f"endpoint {raw!r} contains a path; expected host, host:port, or tcp://host[:port]")
+
+    def _strict_port(text):
+        if not text or not text.isdigit():
+            raise ValueError(f"invalid port {text!r} in --node endpoint {raw!r}; port must be a number 1-65535")
+        port = int(text)
+        if not (1 <= port <= 65535):
+            raise ValueError(f"port {port} in --node endpoint {raw!r} is out of range 1-65535")
+        return port
+
+    host = None
+    port = int(default_port)
+    if s.startswith("["):
+        end = s.find("]")
+        if end == -1:
+            raise ValueError(f"endpoint {raw!r} has an unclosed '['; expected [ipv6] or [ipv6]:port")
+        host = s[1:end]
+        rest = s[end + 1:]
+        if rest:
+            if not rest.startswith(":"):
+                raise ValueError(f"endpoint {raw!r} is malformed after ']'; expected [ipv6] or [ipv6]:port")
+            port = _strict_port(rest[1:])
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            raise ValueError(f"bracketed host {host!r} in --node endpoint {raw!r} is not a valid IPv6 address")
+        if ip.version != 6:
+            raise ValueError(f"bracketed host {host!r} in --node endpoint {raw!r} is not an IPv6 address; brackets are for IPv6 only")
+        host = str(ip)
+    elif s.count(":") >= 2:
+        try:
+            ip = ipaddress.ip_address(s)
+        except ValueError:
+            raise ValueError(f"endpoint {raw!r} is not a valid IPv6 address; use [ipv6]:port form for IPv6 with a port")
+        if ip.version != 6:
+            raise ValueError(f"endpoint {raw!r} is malformed; expected host, host:port, or [ipv6]:port")
+        host = str(ip)
+    elif ":" in s:
+        host, _, port_text = s.rpartition(":")
+        port = _strict_port(port_text)
+    else:
+        host = s
+
+    if not host:
+        raise ValueError(f"endpoint {raw!r} has no host; expected host, host:port, or tcp://host[:port]")
+    if ":" not in host:
+        try:
+            host = str(ipaddress.ip_address(host))
+        except ValueError:
+            if all(ch.isdigit() or ch == "." for ch in host):
+                raise ValueError(f"host {host!r} in --node endpoint {raw!r} looks like an IPv4 address but is not valid")
+            if len(host) > 253 or not re.fullmatch(
+                    r"[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*", host):
+                raise ValueError(f"host {host!r} in --node endpoint {raw!r} is not a valid hostname or IP address")
+            host = host.lower()
+    normalized = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    return host, port, normalized
+
+
+def _bootstrap_entry_key(entry):
+    """(host, port) identity of a bootstrap_nodes entry, for dedup."""
+    try:
+        h, p = parse_ip_port(str(entry), 8081)
+        return (str(h).strip().lower(), int(p))
+    except Exception:
+        return (str(entry).strip().lower(), 8081)
+
+
+def _apply_node_bootstrap_flag(config, host, port, normalized, config_path):
+    """R65: add the --node endpoint as an ADDITIONAL bootstrap peer.
+
+    Secondary condition only: seed DNS, registry, and DHT discovery are
+    untouched, and the endpoint joins p2p.bootstrap_nodes so the
+    existing bootstrap dialling, backoff/cooldown, genesis-learn, sync,
+    and bootstrap exemptions apply to it. The endpoint is persisted to
+    config.yaml p2p.bootstrap_nodes (deduplicated) so restarts keep it;
+    deleting that entry is the undo. Returns a status string:
+    'added+persisted', 'added', or 'already-present'.
+    """
+    p2p_cfg = config.setdefault("p2p", {})
+    existing = p2p_cfg.get("bootstrap_nodes")
+    if not isinstance(existing, list):
+        logger.warning("[P2P] --node: config p2p.bootstrap_nodes is not a list; "
+                       "using the default seed plus the --node endpoint for this run")
+        existing = [GENESIS_BOOTSTRAP_ENDPOINT]
+        p2p_cfg["bootstrap_nodes"] = existing
+    key = (str(host).lower(), int(port))
+    if any(_bootstrap_entry_key(e) == key for e in existing):
+        logger.info(f"[P2P] --node {normalized}: already in bootstrap peers "
+                    f"{existing}; seed/DNS/registry discovery unchanged")
+        return "already-present"
+    existing.append(normalized)
+    logger.info(f"[P2P] --node {normalized}: added as additional bootstrap peer "
+                f"(bootstrap peers now {existing}); seed/DNS/registry discovery unchanged")
+    # Persist (read-modify-write, mirroring _persist_config): other
+    # config keys on disk are preserved; only p2p.bootstrap_nodes is set.
+    try:
+        import yaml as _yaml
+        try:
+            with open(config_path, encoding="utf-8") as _f:
+                disk = _yaml.safe_load(_f) or {}
+        except FileNotFoundError:
+            disk = {}
+        if not isinstance(disk, dict):
+            raise ValueError("config file top level is not a mapping")
+        disk_p2p = disk.setdefault("p2p", {})
+        if not isinstance(disk_p2p, dict):
+            raise ValueError("config p2p section is not a mapping")
+        disk_list = disk_p2p.get("bootstrap_nodes")
+        if disk_list is None:
+            # Key absent on disk: write the effective list (default seed
+            # plus endpoint) so the seed stays explicit, not dropped.
+            disk_p2p["bootstrap_nodes"] = list(existing)
+        elif isinstance(disk_list, list):
+            if not any(_bootstrap_entry_key(e) == key for e in disk_list):
+                disk_list.append(normalized)
+            disk_p2p["bootstrap_nodes"] = disk_list
+        else:
+            raise ValueError("config p2p.bootstrap_nodes is not a list")
+        with open(config_path, "w", encoding="utf-8") as _f:
+            _yaml.safe_dump(disk, _f, sort_keys=False)
+        logger.warning(f"[P2P] --node {normalized}: saved to {config_path} "
+                       f"p2p.bootstrap_nodes so restarts keep this peer; "
+                       f"delete that entry from {config_path} to undo")
+        return "added+persisted"
+    except Exception as _e:
+        logger.error(f"[P2P] --node {normalized}: could not save to {config_path} ({_e}); "
+                     f"peer is used for this run only, pass --node again on restart")
+        return "added"
+
 
 def _mutual_dial_keep(local_id, remote_id) -> bool:
     # Falsy/unknown ids and self-dial never keep: both ends close.
@@ -15820,6 +16012,14 @@ def _lan_dialable(ip_str: str) -> bool:
         return False
     if str(o) == "169.254.169.254":
         return False
+    # R65: Python ipaddress is_private also covers link-local
+    # (169.254.0.0/16, fe80::/10) and reserved 240.0.0.0/4, which the
+    # docstring above has always said must never be dialed. Exclude
+    # them explicitly (::1 reports is_reserved; loopback stays allowed).
+    if o.is_link_local or o.is_multicast:
+        return False
+    if o.is_reserved and not o.is_loopback:
+        return False
     return bool(o.is_private or o.is_loopback)
 
 
@@ -15908,6 +16108,8 @@ class P2PNode:
         self._snapshot_last_attempt = 0.0
         self._snapshot_sync_running = False
         self._snapshot_consec_failures = 0
+        self._snapshot_attempt_started = 0.0
+        self._r66_sync_log_ts = {}
         self._lock = asyncio.Lock()
         self._server = None
         self._dht_server = None
@@ -16569,10 +16771,23 @@ class P2PNode:
                     # while the import lock was held, with no line).
                     _r35_ids = [int(b.get("id", -1)) for b in blocks if isinstance(b, dict)]
                     logger.info(f"[R35] MSG_BLOCKS from {peer.address}: {len(blocks)} blocks ids={_r35_ids} received; importing")
+                    _r66_h_before = int(getattr(self.node, "height", 0) or 0)
                     if hist_fut is not None:
                         hist_fut.set_result(blocks)
                     else:
                         await self.node.import_blocks(blocks)
+                        _r66_h_after = int(getattr(self.node, "height", 0) or 0)
+                        if blocks and _r66_h_after <= _r66_h_before:
+                            _r66_ids = [int(b.get("id", -1)) for b in blocks if isinstance(b, dict)]
+                            _r66_min = min(_r66_ids) if _r66_ids else -1
+                            _r66_why = (
+                                f"lowest block {_r66_min} is above local height {_r66_h_before} (parent/genesis not yet imported)"
+                                if _r66_min > _r66_h_before else
+                                "blocks already present, rejected, or fork-skipped (see [IMPORT]/[Verify] lines)")
+                            self._r66_sync_log(
+                                f"blocks-no-progress:{_r66_h_before}:{_r66_min}",
+                                f"[R66] MSG_BLOCKS from {peer.address}: {len(blocks)} blocks processed but height did not advance ({_r66_h_before} -> {_r66_h_after}): {_r66_why}",
+                                level="warning")
                     if blocks:
                         try:
                             peer.height = max(peer.height, self._bound_peer_height(int(blocks[-1].get("id", 0)) + 1))
@@ -17615,9 +17830,18 @@ class P2PNode:
             return
         if h == "101.127.80.48":
             h = GENESIS_NODE_HOST
+        # R65: an operator-listed bootstrap peer (config
+        # p2p.bootstrap_nodes or --node) is explicit operator consent
+        # to dial that exact peer, so a private/LAN bootstrap endpoint
+        # is dialable even with allow_private_peers=False. Discovered,
+        # gossiped, and registry peers are never in bootstrap_nodes
+        # and stay fully SSRF-filtered; link-local/reserved/metadata
+        # addresses stay blocked even for bootstrap peers
+        # (_lan_dialable admits RFC1918 + loopback only).
+        _is_operator_bootstrap = addr in (getattr(self, 'bootstrap_nodes', None) or [])
         _ssrf_ok, _ssrf_why, _ssrf_ip = await _ssrf_allows_dial(
             h, p, self._local_ips, self.public_ip,
-            allow_private=bool(getattr(self, 'allow_private_peers', False)))
+            allow_private=bool(getattr(self, 'allow_private_peers', False)) or _is_operator_bootstrap)
         if not _ssrf_ok:
             logger.info(f"[P2P] R4-ssrf-filter: refusing dial {addr}: {_ssrf_why}")
             return
@@ -18515,6 +18739,7 @@ class P2PNode:
                 ranges.append((r0, r1)); r0 = bid; r1 = bid
         ranges.append((r0, r1))
         fetched = {}
+        _r66_hist_deadline = time.monotonic() + SNAPSHOT_HISTORY_TIMEOUT
         for (s, e) in ranges:
             cur = s
             while cur <= e:
@@ -18525,7 +18750,7 @@ class P2PNode:
                 try:
                     payload = json.dumps({"start": cur, "end": chunk_end}).encode()
                     await self._send_message(peer, MSG_GET_BLOCKS, payload)
-                    await asyncio.wait({fut}, timeout=SNAPSHOT_REQUEST_TIMEOUT)
+                    await asyncio.wait({fut}, timeout=max(1.0, min(SNAPSHOT_REQUEST_TIMEOUT, _r66_hist_deadline - time.monotonic())))
                 except Exception as ex:
                     logger.warning(f"[Sync] Snapshot history fetch [{cur},{chunk_end}] from {peer.address} failed: {ex}")
                     return None
@@ -18801,11 +19026,38 @@ class P2PNode:
         # R31 (F11): pre-warm the mazes the tip verify will need
         # (cold generation is the 5-minute snapshot cost).
         _pw0 = time.time()
-        await self.node.consensus._prewarm_mazes(self.node.consensus._maze_keys_for_block(tip))
-        logger.info(f"[Verify] pre-warm snapshot tip block {H}: {time.time() - _pw0:.1f}s")
-        _tv0 = time.time()
-        ok = await self.node.verify_block_proof(tip, _snap_att=_snap_att)
-        logger.info(f"[Sync] tip verify block {H} took {time.time() - _tv0:.1f}s")
+        try:
+            # R66: bounded pre-warm. A wedged pool must not park
+            # snapshot apply for the 600 s pool cap; on timeout
+            # verify still runs and _ensure_maze_cached falls back
+            # to in-process generation for cold keys.
+            await self.node.consensus._prewarm_mazes(
+                self.node.consensus._maze_keys_for_block(tip),
+                timeout=SNAPSHOT_PREWARM_TIMEOUT)
+            logger.info(f"[Verify] pre-warm snapshot tip block {H}: {time.time() - _pw0:.1f}s")
+            _tv0 = time.time()
+            ok = await asyncio.wait_for(
+                self.node.verify_block_proof(tip, _snap_att=_snap_att),
+                timeout=SNAPSHOT_TIP_VERIFY_TIMEOUT)
+            logger.info(f"[Sync] tip verify block {H} took {time.time() - _tv0:.1f}s")
+        except asyncio.TimeoutError:
+            logger.warning(f"[R66] Snapshot tip verify block {H} timed out after {SNAPSHOT_TIP_VERIFY_TIMEOUT}s - rejecting snapshot, caller falls back to block sync")
+            for bid in added:
+                try:
+                    await self.node.db.execute_dml("DELETE FROM blocks WHERE id = ?" if self.node.db.db_type == "sqlite" else "DELETE FROM blocks WHERE id = $1", bid)
+                except Exception:
+                    pass
+            return False
+        except asyncio.CancelledError:
+            # Attempt deadline cancelled us before state load:
+            # remove stored history/tip so a later block sync does
+            # not skip stored-but-unapplied blocks forever.
+            for bid in added:
+                try:
+                    await self.node.db.execute_dml("DELETE FROM blocks WHERE id = ?" if self.node.db.db_type == "sqlite" else "DELETE FROM blocks WHERE id = $1", bid)
+                except Exception:
+                    pass
+            raise
         if not ok:
             logger.warning(f"[Sync] Snapshot sync rejected: tip block {H} failed verify_block_proof")
             for bid in added:
@@ -18954,63 +19206,81 @@ class P2PNode:
         alive = [p for p in peer_list if now - getattr(p, "last_seen", 0) <= PEER_ALIVE_WINDOW]
         return alive or list(peer_list)
 
-    async def _try_snapshot_sync(self, best_peer: EncryptedPeer, peer_list: List[EncryptedPeer]) -> bool:
-        """R22: attempt a snapshot sync from the best peer. Asks
-        ONE peer at a time; a timeout/no-response moves to the
-        next peer, but a VERIFICATION failure stops trying other
-        peers this round and starts the cooldown — the caller
-        retries the snapshot next cycle, never a full sync.
-        Returns True on success."""
+    def _r66_sync_log(self, key, msg, level="info", interval=60.0):
+        """R66: throttle repeated sync-state lines. The wedged
+        live join emitted the same cooldown/in-progress lines
+        every 10 s for minutes; state is now logged on change
+        of key at most once per interval per key."""
         now = time.time()
-        if now - self._snapshot_last_attempt < SNAPSHOT_RETRY_COOLDOWN:
-            logger.info(f"[Sync] Snapshot sync on cooldown ({int(SNAPSHOT_RETRY_COOLDOWN - (now - self._snapshot_last_attempt))}s left) — waiting for the cooldown, then retrying snapshot sync")
-            return False
-        # R21n: only one snapshot sync may run at a time. The history
-        # fetch shares a single future per peer; a second concurrent
-        # attempt would overwrite it and orphan the first fetch, which
-        # then times out. The cooldown only guards the start time, not
-        # an attempt still in progress.
+        last = self._r66_sync_log_ts.get(key, 0.0)
+        if now - last < interval:
+            return
+        self._r66_sync_log_ts[key] = now
+        getattr(logger, level)(msg)
+
+    async def _try_snapshot_sync(self, best_peer: EncryptedPeer, peer_list: List[EncryptedPeer]) -> bool:
+        """R22/R66: attempt a snapshot sync from the best peer.
+        Asks ONE peer at a time; timeout/no-response/rejection
+        moves to the next peer. The WHOLE attempt is capped at
+        SNAPSHOT_ATTEMPT_TIMEOUT: on expiry the attempt is
+        cancelled (apply rolls back stored history/tip if it had
+        not loaded state), _snapshot_sync_running always resets
+        in finally, and the caller falls back to verified block
+        sync. Returns True on success."""
+        now = time.time()
         if self._snapshot_sync_running:
-            logger.info("[Sync] Snapshot sync already in progress — waiting for the attempt in progress")
+            _age = now - getattr(self, "_snapshot_attempt_started", now)
+            self._r66_sync_log(
+                "snapshot-in-progress",
+                f"[Sync] Snapshot sync already in progress ({_age:.0f}s, cap {SNAPSHOT_ATTEMPT_TIMEOUT}s) - waiting for the attempt in progress",
+                level="warning" if _age > SNAPSHOT_ATTEMPT_TIMEOUT else "info")
+            return False
+        if now - self._snapshot_last_attempt < SNAPSHOT_RETRY_COOLDOWN:
+            self._r66_sync_log(
+                "snapshot-cooldown",
+                f"[Sync] Snapshot sync on cooldown ({int(SNAPSHOT_RETRY_COOLDOWN - (now - self._snapshot_last_attempt))}s left) - block sync proceeds meanwhile")
             return False
         self._snapshot_sync_running = True
+        self._snapshot_attempt_started = now
         try:
             self._snapshot_last_attempt = now
-            # R30: re-apply the alive filter here (callers pass an
-            # alive-filtered list, but the first attempt must go to
-            # a live peer even if the list was built earlier) and
-            # break height ties by lowest address, so the choice is
-            # deterministic instead of list order.
-            ordered = sorted(self._alive_peers(peer_list), key=lambda p: (-p.height, p.address))
-            seen = set()
-            for peer in ordered:
-                if peer.address in seen:
-                    continue
-                seen.add(peer.address)
-                logger.info(f"[Sync] Snapshot sync: requesting snapshot from {peer.address} (height {peer.height})")
-                resp = await self._request_snapshot(peer)
-                if resp is None:
-                    logger.warning(f"[Sync] Snapshot sync: no snapshot from {peer.address} — trying next peer")
-                    continue
-                reason = await self._verify_snapshot_response(resp, peer_list)
-                if reason is not None:
-                    # R24 (F7): one peer answering with a bad
-                    # snapshot must not veto the whole round —
-                    # try the next peer instead of giving up.
+
+            async def _attempt() -> bool:
+                ordered = sorted(self._alive_peers(peer_list), key=lambda p: (-p.height, p.address))
+                seen = set()
+                for peer in ordered:
+                    if peer.address in seen:
+                        continue
+                    seen.add(peer.address)
+                    logger.info(f"[Sync] Snapshot sync: requesting snapshot from {peer.address} (height {peer.height})")
+                    resp = await self._request_snapshot(peer)
+                    if resp is None:
+                        logger.warning(f"[Sync] Snapshot sync: no snapshot from {peer.address} - trying next peer")
+                        continue
+                    reason = await self._verify_snapshot_response(resp, peer_list)
+                    if reason is not None:
+                        self._snapshot_consec_failures += 1
+                        logger.warning(f"[Sync] Snapshot sync REJECTED from {peer.address}: {reason} - trying next peer")
+                        continue
+                    if await self._apply_snapshot_response(resp, peer):
+                        self._snapshot_consec_failures = 0
+                        return True
                     self._snapshot_consec_failures += 1
-                    logger.warning(f"[Sync] Snapshot sync REJECTED from {peer.address}: {reason} — trying next peer")
-                    continue
-                if await self._apply_snapshot_response(resp, peer):
-                    self._snapshot_consec_failures = 0
-                    return True
+                    logger.warning(f"[Sync] Snapshot sync: apply failed for {peer.address} - caller falls back to block sync")
+                    return False
                 self._snapshot_consec_failures += 1
-                logger.warning(f"[Sync] Snapshot sync: apply failed for {peer.address} — will retry snapshot sync next cycle")
+                logger.warning("[Sync] Snapshot sync: no peer offered a snapshot - caller falls back to block sync")
                 return False
-            self._snapshot_consec_failures += 1
-            logger.warning("[Sync] Snapshot sync: no peer offered a snapshot — waiting for a snapshot source")
-            return False
+
+            try:
+                return await asyncio.wait_for(_attempt(), timeout=SNAPSHOT_ATTEMPT_TIMEOUT)
+            except asyncio.TimeoutError:
+                self._snapshot_consec_failures += 1
+                logger.error(f"[R66] Snapshot sync attempt timed out after {SNAPSHOT_ATTEMPT_TIMEOUT}s (failures={self._snapshot_consec_failures}) - attempt cancelled, caller falls back to verified block sync")
+                return False
         finally:
             self._snapshot_sync_running = False
+            self._snapshot_attempt_started = 0.0
 
     async def _request_checkpoints(self, peers: List[EncryptedPeer], timeout: float = 5.0) -> Optional[Dict]:
         futures = {}
@@ -19099,26 +19369,40 @@ class P2PNode:
             gap = best_height - self.node.height
             if gap <= SNAPSHOT_SYNC_THRESHOLD:
                 self._snapshot_consec_failures = 0
-            logger.info(f"[P2P] Syncing from {best_peer.address}: local={self.node.height}, remote={best_height}")
+            self._r66_sync_log(
+                f"syncing:{best_peer.address}:{self.node.height}:{best_height}",
+                f"[P2P] Syncing from {best_peer.address}: local={self.node.height}, remote={best_height}")
 
             # R24 (F14): the checkpoint round-trip was fetched
             # and then discarded (only logged) — it added 5 s
             # to every far-behind sync cycle for no effect.
             # Removed.
 
-            # R22: snapshot sync ONLY when far behind or at
-            # height 0 — the node only ever needs the state
-            # at the tip plus the last 100 blocks, never the
-            # full history from genesis. If no snapshot source
-            # answers, wait and retry next cycle — never burn
-            # a full sync on a chain that may hold a corrupt
-            # block the snapshot would skip.
-            if self.node.height == 0 or gap > SNAPSHOT_SYNC_THRESHOLD:
+            # R66: snapshot is the preferred FIRST path only when
+            # far behind (gap > threshold). A modest gap - including
+            # a fresh node at height 0 facing height ~60 - syncs
+            # sequentially by verified blocks from genesis; snapshot
+            # apply's pre-warm/verify must never gate a short chain.
+            # Far behind: one bounded snapshot attempt, then fall
+            # through to the same chunked verified block sync below
+            # on failure/timeout/cooldown instead of waiting forever.
+            # Block sync verifies every block exactly as before, so
+            # a corrupt block is rejected, never skipped; the stuck
+            # logic below still retries snapshot as a rescue.
+            if gap > SNAPSHOT_SYNC_THRESHOLD:
                 if await self._try_snapshot_sync(best_peer, peer_list):
-                    logger.info("[Sync] Snapshot sync succeeded — resuming normal sync from the new tip")
+                    logger.info("[Sync] Snapshot sync succeeded - resuming normal sync from the new tip")
                     continue
-                logger.info("[Sync] Snapshot sync did not complete — waiting for a snapshot source (no full sync while far behind)")
-                continue
+                if self._snapshot_sync_running:
+                    self._r66_sync_log(
+                        "snapshot-running-wait",
+                        "[Sync] Snapshot attempt still running - deferring block sync until it finishes or times out")
+                    continue
+                self._r66_sync_log(
+                    f"snapshot-fallback:{self.node.height}:{best_height}",
+                    f"[R66] Snapshot did not complete (local={self.node.height}, remote={best_height}) - falling back to chunked verified block sync",
+                    level="warning")
+                # fall through to block sync below
             max_chunks_this_cycle = 25
             rewound_this_stall = False
             for _ in range(max_chunks_this_cycle):
@@ -19282,12 +19566,19 @@ class P2PNode:
             return
         _sw_peers = self._alive_peers(list(self.peers.values()))
         best_peer = max(_sw_peers, key=lambda p: p.height)
-        # R22: snapshot sync ONLY when far behind or at height 0
-        # (see _sync_loop). No full-sync fallback while far
-        # behind — wait for a snapshot source instead.
-        if self.node.height == 0 or (best_peer.height - self.node.height) > SNAPSHOT_SYNC_THRESHOLD:
-            await self._try_snapshot_sync(best_peer, _sw_peers)
-            return
+        # R66: same policy as _sync_loop - snapshot first only
+        # when far behind; modest gaps (including height 0) and
+        # snapshot failure/cooldown fall through to verified
+        # block requests below. Never wait forever on snapshot.
+        if (best_peer.height - self.node.height) > SNAPSHOT_SYNC_THRESHOLD:
+            if await self._try_snapshot_sync(best_peer, _sw_peers):
+                return
+            if self._snapshot_sync_running:
+                return
+            self._r66_sync_log(
+                f"snapshot-fallback-sw:{self.node.height}:{best_peer.height}",
+                f"[R66] Snapshot did not complete (local={self.node.height}, remote={best_peer.height}) - falling back to verified block sync",
+                level="warning")
         latest = await self.node.block_repo.get_latest()
         if latest is None:
             batch_end = min(best_peer.height, SYNC_BATCH_BLOCKS - 1)
@@ -22522,6 +22813,15 @@ class MicroCoreNode:
             await asyncio.sleep(0.1)
 
     async def import_blocks(self, blocks_data: List[Dict]):
+        # R66: a fresh joiner learns genesis.json during discovery, after
+        # _load_state already ran with no file, so the genesis alloc was
+        # missing when block 1 was first imported and its state_root check
+        # failed until some later _load_state applied the alloc. Apply it
+        # (idempotent, marker-guarded) before importing anything.
+        try:
+            await self._ensure_genesis_alloc()
+        except Exception as _ga_e:
+            logger.warning(f"[GENESIS] alloc ensure before import failed: {_ga_e}")
         # R35 (N3): pre-warm BEFORE the import lock. The pre-warm
         # used to run inside _import_blocks_inner (first await under
         # the lock), so a block-196 import held the lock for >=45 s
@@ -24440,7 +24740,38 @@ class MicroCoreNode:
                         except Exception:
                             winner_wallet = None
                 if winner_wallet:
-                    await self.balance_repo.add(winner_wallet, reward)
+                    # R66: the producer seals the state_root with the reward
+                    # credited under the miner row's wallet case verbatim
+                    # (checksummed), while its DB credit lands on the
+                    # lowercase row. A snapshot joiner inherits both rows
+                    # (checksummed frozen at the first reward), but a
+                    # sequential importer only ever created the lowercase
+                    # row, so block 1's root never matched (AuxStateError
+                    # loop) and block sync from genesis could not advance.
+                    # Replicate the snapshot state exactly: the first reward
+                    # to a checksummed wallet creates the checksummed row;
+                    # later rewards credit lowercase as before. Root check
+                    # below still verifies the result against the sealed
+                    # root, so nothing is weakened.
+                    _ww = str(winner_wallet)
+                    _chk_row = None
+                    if _ww != _ww.lower():
+                        _q = ("SELECT bal FROM balances WHERE wallet = ?"
+                              if self.db.db_type == "sqlite" else
+                              "SELECT bal FROM balances WHERE wallet = $1")
+                        _chk_row = await self.db.fetchrow(_q, _ww)
+                    if _ww != _ww.lower() and not _chk_row:
+                        if self.db.db_type == "sqlite":
+                            await self.db.execute_dml(
+                                "INSERT OR REPLACE INTO balances (wallet, bal) VALUES (?,?)",
+                                _ww, int(reward))
+                        else:
+                            await self.db.execute_dml(
+                                "INSERT INTO balances (wallet, bal, updated_at) VALUES ($1,$2,NOW()) "
+                                "ON CONFLICT (wallet) DO UPDATE SET bal = $2, updated_at = NOW()",
+                                _ww, int(reward))
+                    else:
+                        await self.balance_repo.add(winner_wallet, reward)
                 else:
                     logger.warning(f"[IMPORT-REWARD] Cannot resolve wallet for winner {winner} in block {block['id']}; reward {reward} not credited")
             if reward > 0:
@@ -29021,7 +29352,13 @@ class MicroCoreNode:
         _validator_boot_mode()
         await self.db.initialize()
         await self.db.create_tables()
-        await self._normalize_wallet_case()
+        # R66: do NOT merge checksummed balance rows into lowercase at
+        # startup. Those rows are part of the sealed state_root (the
+        # producer credits the root under the miner wallet's case
+        # verbatim); deleting them on restart changed this node's
+        # root derivation versus every follower that still held them,
+        # wedging import at the next block (AuxStateError loop).
+        # _normalize_wallet_case is retained but no longer called.
         await self._load_state()
         await self._restore_from_latest_snapshot()
         await self._verify_chain_integrity()
@@ -29136,7 +29473,16 @@ async def main():
     parser.add_argument('--no-dht', action='store_true', help='Disable DHT')
     parser.add_argument('--allow-new-genesis', action='store_true', help='DELIBERATE new-chain init (seed node only): create a genesis when none can be synced. NEVER use on joining nodes - they must copy genesis.json from the network instead.')
     parser.add_argument('--genesis-file', type=str, default=None, help='Path to the intended genesis file (overrides MCX_GENESIS_FILE env, node.genesis_file config, and the genesis.json default)')
+    parser.add_argument('--node', type=str, default=None, metavar='ENDPOINT', help='Additional bootstrap peer to connect to: host, host:port, or tcp://host[:port] (default P2P port 8081). Secondary to seed/DNS/registry discovery - use when the seed is offline or seed finding fails. Saved to config.yaml p2p.bootstrap_nodes; delete that entry to undo.')
     args = parser.parse_args()
+
+    # R65: validate --node before any startup work (fail fast, clear error).
+    _node_endpoint = None
+    if args.node is not None:
+        try:
+            _node_endpoint = parse_node_endpoint(args.node, default_port=8081)
+        except ValueError as _ne:
+            parser.error(f"--node: {_ne}")
 
     config = load_config()
     if args.config:
@@ -29155,6 +29501,8 @@ async def main():
         logger.warning("[Node] R4-password-cli: --password exposes the secret via the process list; prefer the MCX_PASSWORD environment variable")
     if args.no_dht:
         config['p2p']['dht_enabled'] = False
+    if _node_endpoint is not None:
+        _apply_node_bootstrap_flag(config, *_node_endpoint, CONFIG_PATH)
 
     global DHT_ENABLED
     DHT_ENABLED = config['p2p'].get('dht_enabled', True)
