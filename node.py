@@ -372,7 +372,7 @@ DEFAULT_CONFIG = {
     # (no protocol min fee; token creation is a flat hardcoded SVF
     # fee). max_fee / fee_per_byte were already dead keys.
     'fees': {'max_fee': 100000, 'fee_per_byte': 10, 'rbf_increment': 1.1, 'cpfp_min_fee': 100},
-    'p2p': {'genesis_node': 'munexseed.duckdns.org', 'dns_seeds': ['munexseed.duckdns.org'], 'bootstrap_nodes': ['munexseed.duckdns.org:8081'], 'dht_bootstrap_nodes': ['munexseed.duckdns.org:8083'], 'fallback_nodes': [], 'max_peers': 50, 'ban_threshold': 5, 'ban_duration': 3600, 'dht_enabled': True, 'discovery_interval': 300, 'discovery_timeout': 60, 'registry_url': 'https://munex-registry.animax-plorer22.workers.dev/nodes', 'registry_enabled': True, 'registry_interval': 300, 'allow_private_peers': False, 'tunnel_host': ''},
+    'p2p': {'genesis_node': '62.83.173.198', 'dns_seeds': ['62.83.173.198'], 'bootstrap_nodes': ['62.83.173.198:8081'], 'dht_bootstrap_nodes': ['62.83.173.198:8083'], 'fallback_nodes': [], 'max_peers': 50, 'ban_threshold': 5, 'ban_duration': 3600, 'dht_enabled': True, 'discovery_interval': 300, 'discovery_timeout': 60, 'allow_private_peers': False, 'tunnel_host': ''},
     # GAS-USED-1 / v9.3: gas_price / gas_limit_default / max_block_gas
     # / max_block_txs / max_bytecode are HARDCODED protocol constants
     # now (see the GAS-USED-1 block); a config.yaml that sets them
@@ -467,13 +467,12 @@ TARGET_CATCH_TIME = CONFIG['consensus'].get('target_catch_time', 60.0)
 # gasPrice, no min/max); native token ops pay the hardcoded SVF
 # schedule below. (MIN_FEE / TOKEN_CREATION_MULTIPLIER removed.)
 # MAX_FEE / FEE_PER_BYTE deleted (defined, never read;
-GENESIS_NODE = "munexseed.duckdns.org"
-GENESIS_NODE_HOST = "munexseed.duckdns.org"
+GENESIS_NODE = "62.83.173.198"
+GENESIS_NODE_HOST = "62.83.173.198"
 GENESIS_NODE_P2P_PORT = 8081
 GENESIS_NODE_DHT_PORT = 8083
 GENESIS_NODE_WS_PORT = 8080
 GENESIS_BOOTSTRAP_ENDPOINT = f"{GENESIS_NODE_HOST}:{GENESIS_NODE_P2P_PORT}"
-REGISTRY_URL_DEFAULT = "https://munex-registry.animax-plorer22.workers.dev/nodes"
 
 BURN_ADDRESS_ZERO = "0x0000000000000000000000000000000000000000"
 BURN_ADDRESS_DEAD = "0x000000000000000000000000000000000000dEaD"
@@ -3860,7 +3859,7 @@ def _svf_committee_generate_certificate(dkg_config: dict, evidence_root: bytes,
         "beacon_output": beacon_output.hex(),
         "canonical_message": msg.hex(),
     }
-_SVF_PROFILE_REGISTRY: dict = {}
+_SVF_PROFILE_STORE: dict = {}
 
 _SVF_EVIDENCE_STORE: dict = {}
 
@@ -15416,7 +15415,7 @@ def _bootstrap_entry_key(entry):
 def _apply_node_bootstrap_flag(config, host, port, normalized, config_path):
     """R65: add the --node endpoint as an ADDITIONAL bootstrap peer.
 
-    Secondary condition only: seed DNS, registry, and DHT discovery are
+    Secondary condition only: seed DNS and DHT discovery are
     untouched, and the endpoint joins p2p.bootstrap_nodes so the
     existing bootstrap dialling, backoff/cooldown, genesis-learn, sync,
     and bootstrap exemptions apply to it. The endpoint is persisted to
@@ -15434,11 +15433,11 @@ def _apply_node_bootstrap_flag(config, host, port, normalized, config_path):
     key = (str(host).lower(), int(port))
     if any(_bootstrap_entry_key(e) == key for e in existing):
         logger.info(f"[P2P] --node {normalized}: already in bootstrap peers "
-                    f"{existing}; seed/DNS/registry discovery unchanged")
+                    f"{existing}; seed/DNS discovery unchanged")
         return "already-present"
     existing.append(normalized)
     logger.info(f"[P2P] --node {normalized}: added as additional bootstrap peer "
-                f"(bootstrap peers now {existing}); seed/DNS/registry discovery unchanged")
+                f"(bootstrap peers now {existing}); seed/DNS discovery unchanged")
     # Persist (read-modify-write, mirroring _persist_config): other
     # config keys on disk are preserved; only p2p.bootstrap_nodes is set.
     try:
@@ -15530,7 +15529,7 @@ def _dial_dup_action(local_id, remote_id, direction, loopback, has_existing) -> 
 # stream. No consensus code, no message handling, no check is touched.
 # A tunnel hostname is NOT an IP: the raw-TCP SSRF filter must never see
 # it. _ws_dial_allowed (P2PManager) resolves the hostname and judges the
-# resolved IPs by the same rule as registry IP endpoints (public always,
+# resolved IPs by the same rule as IP peer endpoints (public always,
 # private/loopback only with allow_private_peers).
 
 
@@ -15631,7 +15630,7 @@ class _WSByteWriter:
 
 def _p2p_ws_from_ws_url(ws_url):
     """Derive the /p2p URL from a miner WS URL (contract fallback when a
-    registry / MSG_PEERS entry carries ws_url but no p2p_ws)."""
+    MSG_PEERS entry carries ws_url but no p2p_ws)."""
     try:
         text = str(ws_url or "").strip()
         if not text:
@@ -15815,11 +15814,9 @@ async def perform_handshake(reader: asyncio.StreamReader, writer: asyncio.Stream
     if isinstance(peername, tuple):
         host = peername[0]
         port = peername[1]
-        if host in ("101.127.80.48", GENESIS_NODE_HOST):
-            host = GENESIS_NODE_HOST
         addr_str = f"[{host}]:{port}" if ":" in str(host) else f"{host}:{port}"
     else:
-        addr_str = str(peername).replace("101.127.80.48", GENESIS_NODE_HOST)
+        addr_str = str(peername)
 
     remote_genesis = remote_hello.get("genesis_hash", "")
     remote_genesis_body = remote_hello.get("genesis_body")
@@ -16049,7 +16046,7 @@ def resolve_seed_lists(p2p_cfg) -> tuple:
     """Operator-configured seeds win; documented defaults fill only ABSENT keys.
 
     Returns (genesis_node, dns_seeds, bootstrap_nodes, dht_bootstrap_nodes).
-    Previously every list was force-prefixed with munexseed.duckdns.org even
+    Previously every list was force-prefixed with the default seed even
     when the operator configured alternatives, so a private/testnet
     deployment kept dialing the default seed. An explicitly configured
     empty list is respected (isolated testnet/sim with zero seeds);
@@ -16084,7 +16081,7 @@ def resolve_seed_lists(p2p_cfg) -> tuple:
 
 
 class P2PNode:
-    """Encrypted P2P networking with DNS seeding, DHT, and registry."""
+    """Encrypted P2P networking with DNS seeding and DHT."""
     def __init__(self, node, db):
         self.node = node
         self.db = db
@@ -16245,33 +16242,22 @@ class P2PNode:
                         self._bootstrap_ips.add(str(_sa[0]))
             except Exception:
                 pass
-        self.registry_url = str(p2p_cfg.get('registry_url', REGISTRY_URL_DEFAULT)).strip()
-        self.registry_enabled = _strict_bool(
-            'p2p.registry_enabled', p2p_cfg.get('registry_enabled', True))
-        self.registry_interval = max(60, int(p2p_cfg.get('registry_interval', 300) or 300))
-        self._registry_last_fetch = 0.0
-        self._registry_cached_peers = []
-        # R21: WS-ONLY tunnel peers from the registry —
-        # [{host, ws_url}]. Never P2P-dialled. Replaced
-        # wholesale on each registry refresh so a changed
-        # tunnel link drops the stale host.
-        self._registry_tunnel_peers = []
         # TUNNEL-P2P-WS: this node's own tunnel hostname, when it has
         # one. Sources (first wins): p2p.tunnel_host / node.tunnel_host
         # config, MCX_TUNNEL_HOST env, the tunnel helper's
         # tunnel_state.json state file (hosts["8080"] /
         # hostnames["8080"]; munex_tunnel.json is a fallback for
-        # existing setups). Empty = not a tunnel node: no periodic
-        # re-register happens. R46: the host is re-resolved from
-        # the state file on every re-register attempt (see
-        # _maybe_reregister_tunnel), because a quick tunnel gets a
-        # NEW random hostname on every restart and tunnel-watch
-        # rewrites the file when it remakes a dead link; caching
-        # it once at startup meant the node re-registered a stale
-        # (dead) link forever and never appeared on the registry.
+        # existing setups). There is no central listing any more:
+        # the operator shares the tunnel link manually and users
+        # connect to it manually. The host is re-resolved from the
+        # state file in _refresh_tunnel_host, because a quick tunnel
+        # gets a NEW random hostname on every restart and
+        # tunnel-watch rewrites the file when it remakes a dead link.
         self._tunnel_host = self._resolve_tunnel_host(p2p_cfg)
         self._tunnel_p2p_cfg = p2p_cfg
-        self._tunnel_last_register = 0.0
+        if self._tunnel_host:
+            logger.info(f"[TUNNEL] tunnel host {self._tunnel_host} - share this link manually; "
+                        f"miners connect to wss://{self._tunnel_host}/ws manually")
         self.fallback_nodes = list(p2p_cfg.get('fallback_nodes', []))
         self.dht_port = int(p2p_cfg.get('dht_port', DHT_PORT))
         self.allow_private_peers = _strict_bool(
@@ -16292,7 +16278,7 @@ class P2PNode:
         return t
 
     async def start(self):
-        """Start the P2P server, DHT, discovery loops, and registry."""
+        """Start the P2P server, DHT, and discovery loops."""
         bind_host = None if BIND_IP in ("0.0.0.0", "::", "", "all") else BIND_IP
         _p2p_port = int(self.node.config.get('node', {}).get('p2p_port', P2P_PORT))
         self._server = await asyncio.start_server(
@@ -16664,19 +16650,16 @@ class P2PNode:
                         # "peers" -- a WS peer's p2p_port (8081) is
                         # NOT diallable through its tunnel, so
                         # advertising it as host:8081 would send
-                        # diallers at a dead port. WS peers (and
-                        # registry tunnel peers) go in
-                        # "tunnel_peers" with their /p2p URL.
+                        # diallers at a dead port. Connected WS
+                        # peers go in "tunnel_peers" with their
+                        # /p2p URL, so tunnel peers still spread
+                        # by peer gossip.
                         if getattr(p, "transport", "tcp") == "ws":
                             if getattr(p, "p2p_ws", ""):
                                 tunnel_list.append({"host": parse_ip_port(p.address)[0], "p2p_ws": p.p2p_ws, "height": int(getattr(p, "height", 0) or 0)})
                             continue
                         h = parse_ip_port(p.address)[0]
                         peers_list.append(f"[{h}]:{p.p2p_port}" if ":" in str(h) else f"{h}:{p.p2p_port}")
-                    for _tp in list(self._registry_tunnel_peers):
-                        _pw = str(_tp.get("p2p_ws") or "")
-                        if _pw and all(_pw != str(_t.get("p2p_ws") or "") for _t in tunnel_list):
-                            tunnel_list.append({"host": str(_tp.get("host") or ""), "ws_url": str(_tp.get("ws_url") or ""), "p2p_ws": _pw, "height": _tp.get("height")})
                 payload = json.dumps({"peers": peers_list[:100], "tunnel_peers": tunnel_list[:100]}).encode()
                 await self._send_message(peer, MSG_PEERS, payload)
             elif msg_type == MSG_PEERS:
@@ -17778,8 +17761,6 @@ class P2PNode:
             if pp == port:
                 if ph == host:
                     return True
-                if host in ("101.127.80.48", GENESIS_NODE_HOST) and ph in ("101.127.80.48", GENESIS_NODE_HOST):
-                    return True
             if ph == host and int(p.p2p_port or 0) == int(port):
                 return True
         return False
@@ -17814,8 +17795,6 @@ class P2PNode:
         return bool(_ips & local)
 
     async def _connect_to_peer(self, addr: str):
-        if "101.127.80.48" in addr:
-            addr = addr.replace("101.127.80.48", GENESIS_NODE_HOST)
         if self._is_peer_connected(addr) or self._is_banned(address=addr):
             return
         try:
@@ -17828,13 +17807,11 @@ class P2PNode:
             logger.debug(f"[P2P] Skipping {addr}: it is this node")
             self._dial_backoff[addr] = time.time() + 86400.0
             return
-        if h == "101.127.80.48":
-            h = GENESIS_NODE_HOST
         # R65: an operator-listed bootstrap peer (config
         # p2p.bootstrap_nodes or --node) is explicit operator consent
         # to dial that exact peer, so a private/LAN bootstrap endpoint
         # is dialable even with allow_private_peers=False. Discovered,
-        # gossiped, and registry peers are never in bootstrap_nodes
+        # gossiped peers are never in bootstrap_nodes
         # and stay fully SSRF-filtered; link-local/reserved/metadata
         # addresses stay blocked even for bootstrap peers
         # (_lan_dialable admits RFC1918 + loopback only).
@@ -18026,9 +18003,8 @@ class P2PNode:
         # R41: the tunnel helper writes tunnel_state.json (tunnel
         # setup state_path), NOT munex_tunnel.json — nothing anywhere
         # writes the latter, so reading only it meant a tunnel node
-        # never learned its own host and _maybe_reregister_tunnel
-        # silently no-opped. Read tunnel_state.json first; keep
-        # munex_tunnel.json as a fallback for existing setups.
+        # never learned its own host. Read tunnel_state.json first;
+        # keep munex_tunnel.json as a fallback for existing setups.
         for _fname in ("tunnel_state.json", "munex_tunnel.json"):
             try:
                 with open(os.path.join(os.getcwd(), _fname), "r", encoding="utf-8") as _fh:
@@ -18046,7 +18022,7 @@ class P2PNode:
         """TUNNEL-P2P-WS SSRF gate for a /p2p hostname. A tunnel hostname
         is NOT an IP, so the raw-TCP SSRF filter must never see it: the
         hostname is resolved here and the resolved IPs are judged by the
-        same rule as registry IP endpoints -- public IPs always diallable,
+        same rule as IP peer endpoints -- public IPs always diallable,
         private/loopback/link-local only when allow_private_peers is set
         (local/test nets). Returns (ok, reason). The check is a gate, not
         a pin: aiohttp resolves again when it connects (same as the TCP
@@ -18257,169 +18233,25 @@ class P2PNode:
                 except Exception:
                     pass
 
-    async def _dial_tunnel_peers(self):
-        """Dial every registry tunnel peer via WS (in addition to the IP
-        endpoints _dial_addrs handles). Backoff and already-connected
-        checks live in _connect_to_peer_ws; this only builds the list."""
-        todo = []
-        seen = set()
-        for tp in list(self._registry_tunnel_peers):
-            if not isinstance(tp, dict):
-                continue
-            url = str(tp.get("p2p_ws") or "")
-            if not url:
-                url = _p2p_ws_from_ws_url(str(tp.get("ws_url") or ""))
-            if not url or url in seen:
-                continue
-            seen.add(url)
-            if self._is_ws_peer_connected(url):
-                continue
-            try:
-                if time.time() < float(self._dial_backoff.get(url, 0.0)):
-                    continue
-            except (TypeError, ValueError, AttributeError):
-                pass
-            todo.append(url)
-        if todo:
-            await asyncio.gather(*[self._connect_to_peer_ws(u) for u in todo], return_exceptions=True)
+    async def _refresh_tunnel_host(self):
+        """Local-only tunnel-host refresh: no network call.
 
-    async def _maybe_reregister_tunnel(self):
-        """Re-register this node's own tunnel link (with current height)
-        at most once per registry_interval, so the registry's served
-        height stays fresh. No-op when this node has no tunnel host.
-        Lightweight: one blocking POST in an executor per interval.
-        R46: re-resolve the host from tunnel_state.json on every
-        attempt (same sources as startup). A remade quick tunnel
-        has a new hostname; re-reading here picks it up, and a
-        file created after startup is picked up too."""
+        Re-resolves this node's own tunnel hostname from
+        tunnel_state.json (same sources as startup), because a
+        remade quick tunnel has a new hostname and tunnel-watch
+        rewrites the file; a file created after startup is picked
+        up too. When the host appears or changes, log plainly that
+        the link must be shared manually — users connect manually.
+        A node with no tunnel host stays silent.
+        """
         try:
             _fresh = self._resolve_tunnel_host(getattr(self, "_tunnel_p2p_cfg", {}) or {})
         except Exception:
             _fresh = ""
         if _fresh and _fresh != getattr(self, "_tunnel_host", ""):
-            logger.info(f"[TUNNEL] tunnel host is now {_fresh} (re-read tunnel_state.json)")
             self._tunnel_host = _fresh
-        host = getattr(self, "_tunnel_host", "")
-        if not host:
-            _now = time.time()
-            if _now - float(getattr(self, "_tunnel_no_host_logged_at", 0.0)) > 3600:
-                self._tunnel_no_host_logged_at = _now
-                logger.warning("[TUNNEL] no tunnel host found (tunnel_state.json missing or no 8080 host) - this node will not appear on the registry until its tunnel link is set")
-            return
-        now = time.time()
-        if now - float(getattr(self, "_tunnel_last_register", 0.0)) < self.registry_interval:
-            return
-        self._tunnel_last_register = now
-        try:
-            loop = asyncio.get_running_loop()
-            ok, status, body = await loop.run_in_executor(
-                None, lambda: tunnel_register_host(host, self.registry_url, height=int(self.node.height)))
-        except Exception as e:
-            logger.debug(f"[TUNNEL] re-register {host} failed: {e}")
-            return
-        if ok:
-            logger.debug(f"[TUNNEL] re-registered {host} height={self.node.height} (status {status})")
-        else:
-            logger.info(f"[TUNNEL] re-register {host} failed (status {status}): {str(body)[:200]}")
-
-    def _fetch_registry_peers_sync(self):
-        # V11: one blocking HTTPS GET of the registry list, run in an
-        # executor so the event loop never stalls. Returns ["host:port"]
-        # P2P endpoints, or [] on any failure (registry down, bad JSON,
-        # non-list) — discovery then falls back to the DNS seeds.
-        # Private/loopback endpoints are dropped unless
-        # p2p.allow_private_peers is set (local/test nets).
-        req = urllib.request.Request(
-            self.registry_url,
-            headers={"User-Agent": "munex-node/11", "Accept": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=10) as res:
-                if res.status != 200:
-                    return []
-                data = json.loads(res.read().decode("utf-8", "replace"))
-        except Exception as e:
-            logger.debug(f"[REGISTRY] fetch failed: {e}")
-            return []
-        endpoints = []
-        tunnel_peers = []
-        if isinstance(data, dict) and isinstance(data.get("nodes"), list):
-            for n in data["nodes"]:
-                if not isinstance(n, dict):
-                    continue
-                # R21: tunnel nodes are WS-only (raw TCP P2P
-                # cannot go through an HTTP Cloudflare Tunnel).
-                # Record the hostname + ws_url; never dial it.
-                if n.get("tunnel"):
-                    host = str(n.get("host") or "").strip().lower()
-                    ws_url = str(n.get("ws_url") or "").strip()
-                    p2p_ws = str(n.get("p2p_ws") or "").strip()
-                    if not p2p_ws and ws_url:
-                        p2p_ws = _p2p_ws_from_ws_url(ws_url)
-                    try:
-                        _h = int(n.get("height")) if n.get("height") is not None else None
-                    except (TypeError, ValueError):
-                        _h = None
-                    if host:
-                        tunnel_peers.append({"host": host, "ws_url": ws_url, "p2p_ws": p2p_ws, "height": _h})
-                        logger.info(f"[REGISTRY] tunnel peer {host} (WS P2P via {p2p_ws or 'ws_url /p2p fallback'})")
-                    continue
-                p2p = n.get("p2p") or ""
-                host, port = parse_ip_port(str(p2p), P2P_PORT)
-                if not host:
-                    continue
-                try:
-                    ip = ipaddress.ip_address(host)
-                except ValueError:
-                    # R21: a p2p hostname (DDNS) — resolve it
-                    # and dial the resolved public IP. An
-                    # unresolvable name, or one that resolves
-                    # to a private/loopback/reserved IP, is
-                    # dropped by the same rule as below.
-                    try:
-                        resolved = socket.gethostbyname(host)
-                    except Exception:
-                        continue
-                    try:
-                        ip = ipaddress.ip_address(resolved)
-                    except ValueError:
-                        continue
-                    host = resolved
-                if not self.allow_private_peers and (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast):
-                    continue
-                endpoints.append(f"{host}:{port}" if ":" not in str(host) else f"[{host}]:{port}")
-        # Deduplicate tunnel peers by host, keeping the first ws_url.
-        _seen = set()
-        _deduped = []
-        for _tp in tunnel_peers:
-            if _tp["host"] not in _seen:
-                _seen.add(_tp["host"])
-                _deduped.append(_tp)
-        return list(dict.fromkeys(endpoints)), _deduped
-
-    async def _fetch_registry_peers(self):
-        if not self.registry_enabled or not self.registry_url:
-            return []
-        # V11: at most one fetch per registry_interval — the discovery
-        # loop runs every ~6 s and the registry list does not change
-        # that fast. Between fetches the cached list is reused; a
-        # failed fetch also waits out the interval before retrying.
-        now = time.time()
-        if now - self._registry_last_fetch < self.registry_interval:
-            return list(self._registry_cached_peers)
-        self._registry_last_fetch = now
-        try:
-            loop = asyncio.get_running_loop()
-            peers, tunnel_peers = await loop.run_in_executor(None, self._fetch_registry_peers_sync)
-        except Exception as e:
-            logger.debug(f"[REGISTRY] fetch failed: {e}")
-            return list(self._registry_cached_peers)
-        self._registry_cached_peers = list(peers)
-        # R21: replace the tunnel-peer list wholesale on each
-        # refresh too, so a changed tunnel link drops the
-        # stale host.
-        self._registry_tunnel_peers = list(tunnel_peers)
-        logger.debug(f"[REGISTRY] tunnel peers: {[t.get('host', '') for t in tunnel_peers]}")
-        return list(peers)
+            logger.info(f"[TUNNEL] tunnel host is now {_fresh} (re-read tunnel_state.json) - "
+                        f"share this link manually; miners connect to wss://{_fresh}/ws manually")
 
     async def _resolve_dns_seeds(self) -> List[str]:
         loop = asyncio.get_running_loop()
@@ -18436,8 +18268,6 @@ class P2PNode:
                     ip = sockaddr[0]
                     if ip not in (self.public_ip, "127.0.0.1", "::1", "0.0.0.0", "::"):
                         endpoint = f"{host}:{port}" if host and not host.replace('.', '').isdigit() else (f"[{ip}]:{port}" if ":" in str(ip) else f"{ip}:{port}")
-                        if "101.127.80.48" in endpoint:
-                            endpoint = endpoint.replace("101.127.80.48", GENESIS_NODE_HOST)
                         discovered_peers.append(endpoint)
             except Exception as e:
                 logger.debug(f"[DNS] Failed to resolve DNS seed '{seed}': {e}")
@@ -18547,10 +18377,7 @@ class P2PNode:
 
     async def _discovery_loop(self):
         while not self._discovery_stop.is_set():
-            registry_peers = await self._fetch_registry_peers()
-            await self._dial_addrs(registry_peers)
-            await self._dial_tunnel_peers()
-            await self._maybe_reregister_tunnel()
+            await self._refresh_tunnel_host()
             dns_peers = await self._resolve_dns_seeds()
             await self._dial_addrs(dns_peers)
 
@@ -27519,26 +27346,12 @@ class MicroCoreNode:
                 # attribute the P2P class never had, and 'info.addr'
                 # which EncryptedPeer never had (its field is
                 # 'address'), so no peer was ever served here.
-                # Connected peers (TCP + WS) and registry tunnel
-                # peers are both listed now; existing fields
-                # (node_id/url/last_seen/height) are unchanged.
+                # Connected peers (TCP + WS) are listed; existing
+                # fields (node_id/url/last_seen/height) unchanged.
                 for addr, info in getattr(self.p2p, 'peers', {}).items():
                     _entry = {"node_id": getattr(info, 'node_id', addr), "url": getattr(info, 'address', addr), "last_seen": getattr(info, 'last_seen', 0), "height": int(getattr(info, 'height', 0) or 0), "transport": getattr(info, 'transport', 'tcp')}
                     if getattr(info, 'p2p_ws', ''):
                         _entry["p2p_ws"] = info.p2p_ws
-                    peers.append(_entry)
-                _seen_hosts = {str(_p.get("url", "")).split(":")[0] for _p in peers}
-                for _tp in list(getattr(self.p2p, '_registry_tunnel_peers', []) or []):
-                    if not isinstance(_tp, dict):
-                        continue
-                    _host = str(_tp.get("host") or "")
-                    if not _host or _host in _seen_hosts:
-                        continue
-                    _entry = {"node_id": "", "url": str(_tp.get("ws_url") or ""), "last_seen": time.time(), "transport": "ws", "host": _host}
-                    if str(_tp.get("p2p_ws") or ""):
-                        _entry["p2p_ws"] = str(_tp.get("p2p_ws"))
-                    if _tp.get("height") is not None:
-                        _entry["height"] = _tp.get("height")
                     peers.append(_entry)
             _api_port = self.config.get('node', {}).get('api_port', API_PORT)
             peers.append({"node_id": "self", "url": f"http://127.0.0.1:{_api_port}/rpc", "last_seen": time.time(), "height": self.height})
@@ -29473,7 +29286,7 @@ async def main():
     parser.add_argument('--no-dht', action='store_true', help='Disable DHT')
     parser.add_argument('--allow-new-genesis', action='store_true', help='DELIBERATE new-chain init (seed node only): create a genesis when none can be synced. NEVER use on joining nodes - they must copy genesis.json from the network instead.')
     parser.add_argument('--genesis-file', type=str, default=None, help='Path to the intended genesis file (overrides MCX_GENESIS_FILE env, node.genesis_file config, and the genesis.json default)')
-    parser.add_argument('--node', type=str, default=None, metavar='ENDPOINT', help='Additional bootstrap peer to connect to: host, host:port, or tcp://host[:port] (default P2P port 8081). Secondary to seed/DNS/registry discovery - use when the seed is offline or seed finding fails. Saved to config.yaml p2p.bootstrap_nodes; delete that entry to undo.')
+    parser.add_argument('--node', type=str, default=None, metavar='ENDPOINT', help='Additional bootstrap peer to connect to: host, host:port, or tcp://host[:port] (default P2P port 8081). Secondary to seed/DNS discovery - use when the fallback node is offline or seed finding fails. Saved to config.yaml p2p.bootstrap_nodes; delete that entry to undo.')
     args = parser.parse_args()
 
     # R65: validate --node before any startup work (fail fast, clear error).
@@ -29610,11 +29423,9 @@ TUNNEL_WS_PORT = 8080
 TUNNEL_API_PORT = 8085
 TUNNEL_P2P_PORT = 8081
 TUNNEL_UDP_PORT = 8083
-TUNNEL_DEFAULT_REGISTRY = "https://munex-registry.animax-plorer22.workers.dev"
 TUNNEL_DEFAULT_INTERVAL = 30
 TUNNEL_DEFAULT_FAILURES = 3
 TUNNEL_PROBE_TIMEOUT = 5
-TUNNEL_REGISTER_TIMEOUT = 8
 TUNNEL_QUICK_URL_RE = re.compile(r"https://[A-Za-z0-9\-]+\.trycloudflare\.com")
 
 TUNNEL_DOWNLOAD_URLS = {
@@ -29810,51 +29621,12 @@ def tunnel_install_instructions():
     tunnel_say("Then run: python node.py --tunnel-setup")
 
 
-def tunnel_register_host(host, registry_url, height=None):
-    # The node's registry_url points at the /nodes list; the helper's
-    # points at the registry base. Both must POST to base + /register,
-    # so a trailing /nodes... segment is dropped here (and nowhere
-    # else): /nodes, /nodes-b, /nodes?x all reduce to the base.
-    _u = urlparse(registry_url.rstrip("/"))
-    _segs = [s for s in _u.path.split("/") if s]
-    if _segs and _segs[-1].startswith("nodes"):
-        _segs.pop()
-    _base = _u.scheme + "://" + _u.netloc + ("/" + "/".join(_segs) if _segs else "")
-    url = _base + "/register"
-    _body = {"host": host}
-    if height is not None:
-        try:
-            _body["height"] = int(height)
-        except (TypeError, ValueError):
-            pass
-    payload = json.dumps(_body).encode("utf-8")
-    request = urllib.request.Request(url, data=payload, method="POST",
-                                     headers={"Content-Type": "application/json", "User-Agent": "munex-tunnel/1.0"})
-    try:
-        with urllib.request.urlopen(request, timeout=TUNNEL_REGISTER_TIMEOUT) as response:
-            body = response.read(2000).decode("utf-8", "replace")
-            return True, response.status, body
-    except urllib.error.HTTPError as err:
-        try:
-            body = err.read(2000).decode("utf-8", "replace")
-        except Exception:
-            body = ""
-        return False, err.code, body
-    except Exception as err:
-        return False, 0, str(err)
-
-
-def tunnel_register_link(host, registry_url, height=None):
-    ok, tunnel_status_show, body = tunnel_register_host(host, registry_url, height=height)
-    if ok:
-        tunnel_say("Registered " + host + " with the registry, miners can find it.")
-        return True
-    if tunnel_status_show == 429:
-        tunnel_say("The registry asked us to slow down (429). It will pick the link up later.")
-        return False
-    tunnel_say("Could not register with the registry (status " + str(tunnel_status_show) + ").")
-    tunnel_say("The link still works, miners just have to type it in by hand.")
-    return False
+def tunnel_announce_link(host):
+    # No central listing: the operator shares the link by hand and
+    # miners / other nodes connect to it manually.
+    tunnel_say("Tunnel link ready: wss://" + host + "/ws")
+    tunnel_say("Share this link manually - miners and other nodes connect to it manually.")
+    return True
 
 
 def tunnel_save_state(path, state):
@@ -29931,7 +29703,7 @@ def tunnel_kill_pid(pid):
 def tunnel_port_forwarding_path():
     tunnel_say("")
     tunnel_say("Port forwarding it is. In your router, forward these to this computer:")
-    tunnel_say("  8080 TCP  miners connect here, the registry checks here")
+    tunnel_say("  8080 TCP  miners connect here")
     tunnel_say("  8081 TCP  node to node")
     tunnel_say("  8085 TCP  website and API")
     tunnel_say("  8083 UDP  peer discovery")
@@ -29944,11 +29716,11 @@ def tunnel_port_forwarding_path():
     tunnel_say("Nothing else to do here.")
 
 
-def tunnel_quick_setup(cloudflared, state_path, registry_url):
+def tunnel_quick_setup(cloudflared, state_path):
     tunnel_say("")
     tunnel_say("Quick tunnel: free, no account, but the link is random and changes")
     tunnel_say("every time the tunnel restarts. This helper will print the new link")
-    tunnel_say("and re-register it each time that happens.")
+    tunnel_say("each time that happens; share it manually, users connect manually.")
     links = {}
     hosts = {}
     pids = {}
@@ -29972,7 +29744,6 @@ def tunnel_quick_setup(cloudflared, state_path, registry_url):
         "hosts": hosts,
         "pids": pids,
         "logs": logs,
-        "registry_url": registry_url,
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     tunnel_save_state(state_path, state)
@@ -29981,14 +29752,14 @@ def tunnel_quick_setup(cloudflared, state_path, registry_url):
     tunnel_say("  miners (8080): " + links[str(TUNNEL_WS_PORT)])
     tunnel_say("  website and API (8085): " + links[str(TUNNEL_API_PORT)])
     tunnel_say("Share the miners link with anyone who wants to mine on your node.")
-    tunnel_register_link(hosts[str(TUNNEL_WS_PORT)], registry_url)
+    tunnel_announce_link(hosts[str(TUNNEL_WS_PORT)])
     tunnel_say("")
     tunnel_say("Keep this tunnel running. To watch it and restart it if it dies, run:")
     tunnel_say("  python node.py --tunnel-watch")
     return True
 
 
-def tunnel_named_setup(cloudflared, state_path, registry_url):
+def tunnel_named_setup(cloudflared, state_path):
     tunnel_say("")
     tunnel_say("Named tunnel: a stable address that survives restarts. You need a")
     tunnel_say("Cloudflare account and a domain whose DNS Cloudflare manages.")
@@ -30054,7 +29825,6 @@ def tunnel_named_setup(cloudflared, state_path, registry_url):
         "config": config_path,
         "pid": proc.pid,
         "log": log_path,
-        "registry_url": registry_url,
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     tunnel_save_state(state_path, state)
@@ -30063,14 +29833,14 @@ def tunnel_named_setup(cloudflared, state_path, registry_url):
     tunnel_say("  miners (8080): https://" + host_8080 + "/ws")
     tunnel_say("  website and API (8085): https://" + host_8085)
     tunnel_say("Share the miners link with anyone who wants to mine on your node.")
-    tunnel_register_link(host_8080, registry_url)
+    tunnel_announce_link(host_8080)
     tunnel_say("")
     tunnel_say("Keep this tunnel running. To watch it and restart it if it dies, run:")
     tunnel_say("  python node.py --tunnel-watch")
     return True
 
 
-def tunnel_setup(cloudflared, node_dir, state_path, registry_url):
+def tunnel_setup(cloudflared, node_dir, state_path):
     tunnel_say("")
     tunnel_say("One thing first: the bucket problem.")
     tunnel_say("Through a tunnel, every miner arrives looking like a single address.")
@@ -30091,8 +29861,8 @@ def tunnel_setup(cloudflared, node_dir, state_path, registry_url):
         ("2", "quick - free, no account, but the link changes on every restart"),
     ])
     if choice == "1":
-        return tunnel_named_setup(cloudflared, state_path, registry_url)
-    return tunnel_quick_setup(cloudflared, state_path, registry_url)
+        return tunnel_named_setup(cloudflared, state_path)
+    return tunnel_quick_setup(cloudflared, state_path)
 
 
 def tunnel_setup_flow(args):
@@ -30117,7 +29887,7 @@ def tunnel_setup_flow(args):
             tunnel_say(error)
             tunnel_install_instructions()
             return 1
-    ok = tunnel_setup(cloudflared, args.node_dir, args.state, args.registry_url)
+    ok = tunnel_setup(cloudflared, args.node_dir, args.state)
     return 0 if ok else 1
 
 
@@ -30180,7 +29950,7 @@ def tunnel_watch_loop(args):
     tunnel_say("so the watcher itself can never eat up the connection bucket.")
     tunnel_say("Press Ctrl-C to stop watching. The tunnel keeps running.")
     failures = {"8080": 0, "8085": 0}
-    registered = set()
+    announced = set()
     try:
         while True:
             state = tunnel_load_state(args.state)
@@ -30208,15 +29978,12 @@ def tunnel_watch_loop(args):
                 if good:
                     failures[port] = 0
                     tunnel_say(stamp + " port " + port + " ok")
-                    if port == "8080" and url not in registered:
-                        # R23: the first registration happens in
-                        # setup, before the node is listening, so
-                        # the registry probe fails and the link is
-                        # never listed. Re-register once the node
-                        # is up and the probe can succeed, so a
-                        # tunnel node shows up in the registry.
-                        registered.add(url)
-                        tunnel_register_link(tunnel_host_of(url), state.get("registry_url") or args.registry_url)
+                    if port == "8080" and url not in announced:
+                        # Announce once the link actually answers:
+                        # there is no central listing, so the
+                        # operator shares this link manually.
+                        announced.add(url)
+                        tunnel_announce_link(tunnel_host_of(url))
                     continue
                 failures[port] += 1
                 tunnel_say(stamp + " port " + port + " failed (" + str(failures[port]) + "/" + str(args.failures) + ")")
@@ -30237,7 +30004,7 @@ def tunnel_watch_loop(args):
                     changed = True
                     tunnel_say("New link for port " + port + ": " + new_url)
                     if port == "8080":
-                        tunnel_register_link(tunnel_host_of(new_url), state.get("registry_url") or args.registry_url)
+                        tunnel_announce_link(tunnel_host_of(new_url))
                 else:
                     if tunnel_restart_named(state, cloudflared):
                         changed = True
@@ -30286,7 +30053,6 @@ def tunnel_main(argv):
     parser.add_argument("--state", default=os.path.join(os.getcwd(), "tunnel_state.json"), help="where the tunnel setup is saved")
     parser.add_argument("--interval", type=int, default=TUNNEL_DEFAULT_INTERVAL, help="seconds between watcher checks")
     parser.add_argument("--failures", type=int, default=TUNNEL_DEFAULT_FAILURES, help="failed checks in a row before a restart")
-    parser.add_argument("--registry-url", default=os.environ.get("MCX_REGISTRY_URL", TUNNEL_DEFAULT_REGISTRY), help="registry to register the tunnel link with")
     args = parser.parse_args(argv)
     if args.tunnel_watch:
         return tunnel_watch_loop(args)
@@ -30296,7 +30062,7 @@ def tunnel_main(argv):
 
 
 def tunnel_start_watcher_thread(state_path):
-    args = types.SimpleNamespace(cloudflared=None, node_dir=None, state=state_path, interval=TUNNEL_DEFAULT_INTERVAL, failures=TUNNEL_DEFAULT_FAILURES, registry_url=os.environ.get("MCX_REGISTRY_URL", TUNNEL_DEFAULT_REGISTRY))
+    args = types.SimpleNamespace(cloudflared=None, node_dir=None, state=state_path, interval=TUNNEL_DEFAULT_INTERVAL, failures=TUNNEL_DEFAULT_FAILURES)
     thread = threading.Thread(target=tunnel_watch_loop, args=(args,), daemon=True, name="tunnel-watcher")
     thread.start()
     return thread
@@ -30346,7 +30112,7 @@ def tunnel_startup_prompt():
             tunnel_say("Tunnel setup did not finish. The node starts without a tunnel; run the setup again with: python node.py --tunnel-setup")
             return
     try:
-        ok = tunnel_setup(cloudflared, None, state_path, os.environ.get("MCX_REGISTRY_URL", TUNNEL_DEFAULT_REGISTRY))
+        ok = tunnel_setup(cloudflared, None, state_path)
     except SystemExit:
         ok = False
     if not ok:
