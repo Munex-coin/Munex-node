@@ -13413,7 +13413,10 @@ class PoSWConsensus:
                 # seal-path height broadcast must not be silent.
                 _height_bcast_failed("PoSW", mid, _le)
         # seal, its update never sealed, producer and follower tables
-        del self._pending_maze_updates[:len(_pending_snap)]
+        _r70_snap_ids = {id(_u) for _u in (_pending_snap or [])}
+        self._pending_maze_updates[:] = [
+            _u for _u in (self._pending_maze_updates or [])
+            if id(_u) not in _r70_snap_ids]
         # Section 3 (Fix 2): retain this seal's own catch records in
         # maze_proofs, so a later attestation of the same maze at that
         # size can be proven from the producer's own store. The follower
@@ -14070,6 +14073,15 @@ class PoSWConsensus:
             # for this round (stale-election miss) -- never seal a block
             # whose attestation and lottery disagree. No new limit, no
             # ruleset change, no check weakened.
+            # R70: freeze this round's pending maze updates BEFORE
+            # candidate sizes are re-resolved. A catch/shrink landing
+            # during proof attach / FIX2 / staging used to enter the
+            # staged block's maze_updates after candidate sizes were
+            # sealed, so verify resolved a different actual size
+            # (seed block 8: candidate 14, actual 15, R28 reject after
+            # the winner signed). Late updates stay pending for the
+            # next block; mining/growth rules unchanged.
+            _r70_pend_snap = list(self._pending_maze_updates or [])
             _seal_sizes = {}
             try:
                 for _r in (await self.maze_repo.get_all() or []):
@@ -14120,7 +14132,7 @@ class PoSWConsensus:
                     # is the same list _stage_block_candidate puts into
                     # the block, so the resolver now sees step 1 exactly
                     # as R28 will.
-                    _r57_pend = list(getattr(self, "_pending_maze_updates", None) or [])
+                    _r57_pend = list(_r70_pend_snap)
                     _r56_blk = {"id": int(block_id), "maze_updates": _r57_pend, "attestation_proof": []}
                     _rsz = await self._resolve_actual_maze_size(_rmid, _r56_blk, _snap_att=_r56_snap_att, _fallback_to_min=False)
                     _rsz = _valid_maze_size(_rsz)
@@ -14210,7 +14222,7 @@ class PoSWConsensus:
                 _f6_mid = str(maze_attestation.get("maze_id", "") or "")
                 if _f6_size > MIN_MAZE_SIZE and _f6_mid:
                     _f6_rec = None
-                    for _pu in reversed(list(self._pending_maze_updates or [])):
+                    for _pu in reversed(list(_r70_pend_snap)):
                         if not isinstance(_pu, dict):
                             continue
                         if str(_pu.get("maze_id") or _pu.get("miner_id") or "") != _f6_mid:
@@ -14274,7 +14286,7 @@ class PoSWConsensus:
                                     continue
                                 _r51_seen.add(_r51_mid.lower())
                                 _r51_rec = None
-                                for _r51_pu in reversed(list(self._pending_maze_updates or [])):
+                                for _r51_pu in reversed(list(_r70_pend_snap)):
                                     if not isinstance(_r51_pu, dict):
                                         continue
                                     if str(_r51_pu.get("maze_id") or _r51_pu.get("miner_id") or "") != _r51_mid:
@@ -14374,7 +14386,7 @@ class PoSWConsensus:
             # nonce-less growth still blocks (fail closed, unchanged).
             try:
                 _mpr2 = getattr(self.node, "maze_proof_repo", None)
-                _r69_pend = list(self._pending_maze_updates or [])
+                _r69_pend = list(_r70_pend_snap)
                 _r69_last_idx = {}
                 for _r69_i, _r69_u in enumerate(_r69_pend):
                     if not isinstance(_r69_u, dict):
@@ -14405,7 +14417,7 @@ class PoSWConsensus:
                     # list, but maze_proofs only holds sizes sealed in
                     # earlier blocks — searching only the store blocked the
                     # seal at height 2.)
-                    for _pu in (self._pending_maze_updates or []):
+                    for _pu in (_r70_pend_snap or []):
                         if not isinstance(_pu, dict):
                             continue
                         if _pu is _u:
@@ -14434,6 +14446,10 @@ class PoSWConsensus:
                             # R69: drop only this stale entry from pending;
                             # every other update seals unchanged. Identity
                             # removal so an equal dict elsewhere stays.
+                            for _r69_j, _r69_e in enumerate(_r70_pend_snap):
+                                if _r69_e is _u:
+                                    del _r70_pend_snap[_r69_j]
+                                    break
                             for _r69_j, _r69_e in enumerate(self._pending_maze_updates or []):
                                 if _r69_e is _u:
                                     del self._pending_maze_updates[_r69_j]
@@ -14529,6 +14545,7 @@ class PoSWConsensus:
                         block_id, prev_hash, winner_miner_id, maze_attestation,
                         _att_proof, _stamped_ts,
                         computed_shrink_factor, _seal_wallet, _seal_pre_bal,
+                        pending_snap=list(_r70_pend_snap),
                         lottery_draw=_lottery_draw)
                     raise _StageRollback()
             except _StageRollback:
@@ -29322,7 +29339,17 @@ class MicroCoreNode:
         self.p2p = P2PNode(self, self.db)
         await self.p2p.start()
 
+        # R70: pending maze updates recovered above (and any appended
+        # since the WS task started) live on the OLD consensus object;
+        # recreating consensus here used to wipe them, so a restarted
+        # producer sealed without its recovered growth records while
+        # verify still resolved sizes from sealed/proven state.
+        _r70_recovered_pending = list(
+            getattr(getattr(self, "consensus", None), "_pending_maze_updates", None) or [])
         self.consensus = PoSWConsensus(self)
+        if _r70_recovered_pending:
+            self.consensus._pending_maze_updates = _r70_recovered_pending
+            logger.info(f"[Recovery] Retained {len(_r70_recovered_pending)} pending maze updates across consensus init")
         await self.mempool.start_cleanup()
         await self.rate_limiter.start_cleanup()
         await self.subnet_rate_limiter.start_cleanup()
