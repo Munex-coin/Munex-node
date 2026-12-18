@@ -14134,9 +14134,20 @@ class PoSWConsensus:
                     # as R28 will.
                     _r57_pend = list(_r70_pend_snap)
                     _r56_blk = {"id": int(block_id), "maze_updates": _r57_pend, "attestation_proof": []}
-                    _rsz = await self._resolve_actual_maze_size(_rmid, _r56_blk, _snap_att=_r56_snap_att, _fallback_to_min=False)
+                    # R71: the resolver lives on MicroCoreNode, not on
+                    # PoSWConsensus. self._resolve_actual_maze_size raised
+                    # AttributeError here, the bare except swallowed it,
+                    # and every candidate silently fell back to the LIVE
+                    # row size. After R69 pruned nonce-less ghost-shrink
+                    # updates from pending, verify resolved the actual
+                    # size from the last remaining pending update (an
+                    # earlier, larger growth) while the attestation
+                    # carried the smaller live size -- R28 reject on
+                    # every signed block, seed stuck at height 8.
+                    _rsz = await self.node._resolve_actual_maze_size(_rmid, _r56_blk, _snap_att=_r56_snap_att, _fallback_to_min=False)
                     _rsz = _valid_maze_size(_rsz)
-                except Exception:
+                except Exception as _r71_e:
+                    logger.warning(f"[R71-SIZE-RESOLVE] block {block_id} candidate {_rmid[:16]} size resolve failed ({type(_r71_e).__name__}: {_r71_e}) -- falling back to live row")
                     _rsz = None
                 if _rsz is None:
                     _rsz = _seal_sizes.get(_rmid)
@@ -14492,6 +14503,43 @@ class PoSWConsensus:
             except Exception as _gp_e:
                 # A store read failure must not weaken the check: fail closed.
                 logger.warning(f"[SEAL-GROWTH-PROOF-1] block {block_id} proof lookup failed ({_gp_e}) — skipping seal")
+                self.node._next_block_time = time.time() + BLOCK_TIME
+                return False
+
+            # R71: deterministic pre-sign size check. Resolve the
+            # winner and every sealed candidate against the EXACT
+            # inputs verify will see (post-prune frozen pending as
+            # maze_updates, the attached attestation_proof, no
+            # snapshot-attestation map -- self-verify passes none).
+            # A mismatch here would fail R28 after the winner signs;
+            # abort the round promptly and re-resolve instead of
+            # wasting the signing round. Verify rules unchanged.
+            try:
+                _r71_blk = {"id": int(block_id), "maze_updates": list(_r70_pend_snap),
+                            "attestation_proof": list(_att_proof or [])}
+                _r71_bad = []
+                _r71_win_actual = await self.node._resolve_actual_maze_size(
+                    str(maze_attestation.get("maze_id", "") or ""), _r71_blk)
+                if _r71_win_actual is None or int(_r71_win_actual) != int(maze_attestation.get("size", 0) or 0):
+                    _r71_bad.append((str(maze_attestation.get("maze_id", ""))[:16],
+                                     int(maze_attestation.get("size", 0) or 0), _r71_win_actual))
+                for _r71_w, _r71_row in (list(_pos) or []):
+                    _r71_mid = str((_r71_row or {}).get("maze_id", "") or "")
+                    _r71_sz = int((_r71_row or {}).get("size", 0) or 0)
+                    if not _r71_mid or _r71_mid == str(maze_attestation.get("maze_id", "") or ""):
+                        continue
+                    _r71_actual = await self.node._resolve_actual_maze_size(
+                        _r71_mid, _r71_blk, _fallback_to_min=False)
+                    if _r71_actual is not None and int(_r71_actual) != _r71_sz:
+                        _r71_bad.append((_r71_mid[:16], _r71_sz, _r71_actual))
+                if _r71_bad:
+                    logger.warning(
+                        f"[R71-SIZE-CHECK] block {block_id}: sealed size != verify actual "
+                        f"{_r71_bad} -- aborting round before signing, re-resolving")
+                    self.node._next_block_time = time.time() + 1.0
+                    return False
+            except Exception as _r71_ce:
+                logger.warning(f"[R71-SIZE-CHECK] block {block_id} pre-sign size check failed ({type(_r71_ce).__name__}: {_r71_ce}) -- skipping seal")
                 self.node._next_block_time = time.time() + BLOCK_TIME
                 return False
 
