@@ -14361,9 +14361,29 @@ class PoSWConsensus:
             # densities), so the state root is unchanged. If the producer
             # has no record for a growth event, the seal stops here as
             # BLOCKED-CONSENSUS (2d); nothing is weakened.
+            # R69: a nonce-less update with no catch record must not wedge
+            # sealing forever (seed stuck at block 8: a ghost shrink to a
+            # size the maze never proved on this chain stayed in pending
+            # while later catches moved the maze on). Verify only checks
+            # the LAST maze_update per miner and the size resolver only
+            # reads the last per maze, so a superseded nonce-less entry
+            # is dropped from pending — the later update still seals and
+            # applies exactly as before. A last-entry nonce-less SHRINK
+            # with no record is likewise dropped and the round retries
+            # so candidate sizes re-resolve without it. A last-entry
+            # nonce-less growth still blocks (fail closed, unchanged).
             try:
                 _mpr2 = getattr(self.node, "maze_proof_repo", None)
-                for _u in list(self._pending_maze_updates or []):
+                _r69_pend = list(self._pending_maze_updates or [])
+                _r69_last_idx = {}
+                for _r69_i, _r69_u in enumerate(_r69_pend):
+                    if not isinstance(_r69_u, dict):
+                        continue
+                    _r69_k = str(_r69_u.get("maze_id") or _r69_u.get("miner_id") or "")
+                    if _r69_k and _valid_maze_size(_r69_u.get("new_size")) is not None:
+                        _r69_last_idx[_r69_k] = _r69_i
+                _r69_pruned_last_shrink = False
+                for _r69_idx, _u in enumerate(_r69_pend):
                     if not isinstance(_u, dict):
                         continue
                     _ns = _valid_maze_size(_u.get("new_size"))
@@ -14407,6 +14427,26 @@ class PoSWConsensus:
                         except Exception:
                             _rec = None
                     if not isinstance(_rec, dict) or _rec.get("caught_at_nonce") is None:
+                        _r69_superseded = _r69_idx < _r69_last_idx.get(_umid, _r69_idx)
+                        _r69_old_sz = _valid_maze_size(_u.get("old_size"))
+                        _r69_shrink = _r69_old_sz is not None and _ns < _r69_old_sz
+                        if _r69_superseded or _r69_shrink:
+                            # R69: drop only this stale entry from pending;
+                            # every other update seals unchanged. Identity
+                            # removal so an equal dict elsewhere stays.
+                            for _r69_j, _r69_e in enumerate(self._pending_maze_updates or []):
+                                if _r69_e is _u:
+                                    del self._pending_maze_updates[_r69_j]
+                                    break
+                            logger.warning(
+                                f"[R69-PRUNE] block {block_id} dropped stale nonce-less "
+                                f"{'shrink' if _r69_shrink else 'update'} for maze {_umid[:16]} "
+                                f"to size {_ns} with no catch record "
+                                f"({'superseded by a later update' if _r69_superseded else 'last entry, retrying round'})"
+                            )
+                            if not _r69_superseded:
+                                _r69_pruned_last_shrink = True
+                            continue
                         logger.warning(
                             f"[BLOCKED-CONSENSUS] block {block_id} growth for maze {_umid[:16]} "
                             f"to size {_ns} has no catch record in maze_proofs — "
@@ -14426,6 +14466,13 @@ class PoSWConsensus:
                         f"size {_ns} proof attached from maze_proofs "
                         f"(nonce {_rec.get('caught_at_nonce')})"
                     )
+                if _r69_pruned_last_shrink:
+                    # Candidate sizes/draw above resolved from the dropped
+                    # shrink; retry promptly so they re-resolve from the
+                    # remaining pending/proven state. No block seals with
+                    # sizes verify would resolve differently.
+                    self.node._next_block_time = time.time() + 1.0
+                    return False
             except Exception as _gp_e:
                 # A store read failure must not weaken the check: fail closed.
                 logger.warning(f"[SEAL-GROWTH-PROOF-1] block {block_id} proof lookup failed ({_gp_e}) — skipping seal")
