@@ -381,6 +381,26 @@ DEFAULT_CONFIG = {
     'mempool': {'max_size': 10000, 'expiry': 3600, 'max_tx_per_block': 100},
     'svf': {'key_file': ''}
 }
+# R68: the node writes config.yaml itself, so a stale loopback bind left
+# by an older default must not need a hand edit from the runner. On load,
+# loopback values for the three listener binds migrate to 0.0.0.0 and the
+# file is rewritten; explicit non-loopback IPs are respected unchanged.
+# Remote RPC stays behind the bearer-token gate (validate_rpc_startup_token
+# auto-generates/saves a token when none is configured, and
+# _rpc_remote_authorized denies non-loopback clients without it).
+_MIGRATED_BIND_KEYS = ('rpc_bind_ip', 'ws_bind_ip', 'bind_ip')
+
+def _is_loopback_bind_value(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    v = value.strip().strip('[]').lower()
+    if v in ('localhost', 'ip6-localhost', 'ipv6-localhost'):
+        return True
+    try:
+        return ipaddress.ip_address(v).is_loopback
+    except ValueError:
+        return False
+
 def load_config():
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     if os.path.exists(CONFIG_PATH):
@@ -392,6 +412,28 @@ def load_config():
                     cfg[k].update(v)
                 else:
                     cfg[k] = v
+            _node_loaded = loaded.get('node') if isinstance(loaded, dict) else None
+            if isinstance(_node_loaded, dict):
+                _migrated = []
+                for _key in _MIGRATED_BIND_KEYS:
+                    if _key in _node_loaded and _is_loopback_bind_value(_node_loaded[_key]):
+                        _migrated.append((_key, _node_loaded[_key]))
+                        _node_loaded[_key] = '0.0.0.0'
+                        cfg['node'][_key] = '0.0.0.0'
+                if _migrated:
+                    for _key, _old in _migrated:
+                        logger.warning(
+                            f"[CONFIG] node.{_key} was {_old!r} (loopback only) in "
+                            f"{CONFIG_PATH}; migrated to 0.0.0.0 automatically so the "
+                            f"listener is reachable from the network. Remote RPC still "
+                            f"requires the bearer token.")
+                    try:
+                        with open(CONFIG_PATH, 'w') as f:
+                            yaml.dump(loaded, f, sort_keys=False)
+                    except Exception as _we:
+                        logger.warning(
+                            f"[CONFIG] Could not rewrite {CONFIG_PATH} with migrated "
+                            f"bind values ({_we}); using 0.0.0.0 for this run anyway.")
             return cfg
         except Exception as e:
             logger.warning(f"Failed to load {CONFIG_PATH}: {e}, using defaults")
