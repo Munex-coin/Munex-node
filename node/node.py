@@ -1,4 +1,46 @@
 #!/usr/bin/env python3
+import sys as _sys
+class _SafeStream:
+    def __init__(self, stream):
+        self._stream = stream
+    def write(self, data):
+        try:
+            return self._stream.write(data)
+        except Exception:
+            return len(data) if isinstance(data, (str, bytes)) else 0
+    def flush(self):
+        try:
+            self._stream.flush()
+        except Exception:
+            pass
+    def reconfigure(self, **kw):
+        try:
+            self._stream.reconfigure(**kw)
+        except Exception:
+            pass
+    def isatty(self):
+        try:
+            return bool(self._stream.isatty())
+        except Exception:
+            return False
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+def _safe_isatty(stream):
+    try:
+        return bool(stream.isatty())
+    except Exception:
+        return False
+for _name in ("stdout", "stderr"):
+    try:
+        _orig = getattr(_sys, _name)
+        if _orig is not None and not isinstance(_orig, _SafeStream):
+            try:
+                _orig.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+            setattr(_sys, _name, _SafeStream(_orig))
+    except Exception:
+        pass
 
 
 _DEPS = [
@@ -19743,7 +19785,7 @@ class MicroCoreNode:
 
     def _setup_wallet(self):
         """Create or load wallet from environment or config."""
-        non_interactive = not sys.stdin.isatty()
+        non_interactive = not (sys.stdin is not None and _safe_isatty(sys.stdin))
 
         configured_wallet = self.config.get('wallet')
         wallet_address = configured_wallet.get('address') if isinstance(configured_wallet, dict) else configured_wallet
