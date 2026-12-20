@@ -11147,6 +11147,8 @@ class PoSWConsensus:
         # R31 (F11): the maze pre-warm process pool, created
         # lazily by _get_maze_pool (None until first use).
         self._maze_pool = None
+        self._pool_disabled = False
+        self._pool_broken_logged = False
         # R37 (F1): single-flight pre-warm - one in-flight pool
         # generation per cache key, shared by all waiters (the
         # _generate_deterministic_maze R34-a pattern, for the pool
@@ -12148,6 +12150,22 @@ class PoSWConsensus:
                         _keys.add((_pseed, int(_psize), int(_pdens), int(_pturb)))
         return _keys
 
+    def _pool_is_broken_error(self, exc):
+        return isinstance(exc, BrokenProcessPool) or "child process terminated abruptly" in str(exc) or "cannot schedule new futures after shutdown" in str(exc) or "process pool is not usable" in str(exc)
+
+    def _disable_maze_pool(self, reason):
+        self._pool_disabled = True
+        self._r52_pool_wedged = True
+        self._r52_pool_wedged_at = time.monotonic()
+        old = getattr(self, "_maze_pool", None)
+        self._maze_pool = None
+        if old is not None:
+            try: old.shutdown(wait=False, cancel_futures=True)
+            except Exception: pass
+        if not getattr(self, "_pool_broken_logged", False):
+            self._pool_broken_logged = True
+            logger.warning(f"[POOL] process pool broken ({reason}) - disabled for this run, maze generation in-process, no pool retries")
+
     def _get_maze_pool(self):
         """R31 (F11): the maze pre-warm process pool, created
         lazily. Spawn (following the VM pool pattern) so workers
@@ -12161,6 +12179,8 @@ class PoSWConsensus:
         # rebuild-storm. The old pool is shut down without waiting;
         # _prewarm tasks still pending on it fail into their own
         # fallback (in-process), they do not hang.
+        if getattr(self, "_pool_disabled", False):
+            return None
         if getattr(self, "_r52_pool_wedged", False):
             _r52_now = time.monotonic()
             _r52_last = getattr(self, "_r52_last_pool_rebuild", None)
@@ -12203,6 +12223,8 @@ class PoSWConsensus:
         self._r48_maze_pool_warmed = True
         try:
             _pool = self._get_maze_pool()
+            if _pool is None:
+                return
             _loop = asyncio.get_running_loop()
             _t0 = time.monotonic()
             await asyncio.gather(
@@ -12232,8 +12254,11 @@ class PoSWConsensus:
         slow generation can delay one block's verify but can never
         park the whole import behind a batch of mazes."""
         _keys = [k for k in (keys or []) if k not in self._maze_cache]
-        if not _keys:
+        if not _keys or getattr(self, "_pool_disabled", False):
             return
+        if len(_keys) > 64:
+            logger.info(f"[POOL] pre-warm batch capped 64/{len(_keys)} keys, rest generated on demand")
+            _keys = _keys[:64]
         _r66_cap = float(timeout) if timeout else float(_R59_INPROCESS_GEN_CAP_S)
         _r66_deadline = time.monotonic() + _r66_cap
         # R35 (N3): log entry (keys, sizes, whether the pool was
@@ -12299,6 +12324,9 @@ class PoSWConsensus:
                 # whenever the pool was rebuilt mid-pre-warm. Treat it
                 # as a failure (retry in pool) like any other error.
                 if isinstance(_r, BaseException):
+                    if self._pool_is_broken_error(_r):
+                        self._disable_maze_pool(_r)
+                        break
                     if isinstance(_r, asyncio.TimeoutError):
                         # R59: the gather already timed out (pool wedged)
                         # - retrying in the same pool would hang the
@@ -12318,6 +12346,8 @@ class PoSWConsensus:
                     try:
                         _key2, _sparse = await asyncio.wait_for(_loop.run_in_executor(_pool, _maze_gen_worker, _k), timeout=max(1.0, _r66_deadline - time.monotonic()))
                     except Exception as _e2:
+                        if self._pool_is_broken_error(_e2):
+                            self._disable_maze_pool(_e2); break
                         logger.warning(f"[Verify] pre-warm pool retry failed for {_k}: {_e2}")
                         continue
                     if len(self._maze_cache) >= self._maze_cache_max:
@@ -12333,6 +12363,10 @@ class PoSWConsensus:
                     self._maze_cache.popitem(last=False)
                 self._maze_cache[_key2] = _sparse
         except Exception as _e:
+            if self._pool_is_broken_error(_e):
+                self._disable_maze_pool(_e)
+                _r37_resolve_mine()
+                return
             logger.warning(f"[Verify] pre-warm pool failed ({_e}) — rebuilding pool and retrying there")
             if getattr(self, "_maze_pool", None) is not None:
                 try:
@@ -12357,6 +12391,8 @@ class PoSWConsensus:
                     try:
                         _key2, _sparse = await asyncio.wait_for(_r48_loop2.run_in_executor(_r48_pool2, _maze_gen_worker, _k), timeout=max(1.0, _r66_deadline - time.monotonic()))
                     except Exception as _e2:
+                        if self._pool_is_broken_error(_e2):
+                            self._disable_maze_pool(_e2); break
                         logger.warning(f"[Verify] pre-warm pool retry failed for {_k}: {_e2}")
                         continue
                     if len(self._maze_cache) >= self._maze_cache_max:
@@ -12441,8 +12477,8 @@ class PoSWConsensus:
         # fallback. The wedge is cleared only when the pool actually
         # delivers a maze, so a rebuilt pool that dies again does not
         # re-arm the wait; after the cooldown the pool is retried.
-        _r60_skip_pool = False
-        if getattr(self, "_r52_pool_wedged", False):
+        _r60_skip_pool = bool(getattr(self, "_pool_disabled", False))
+        if getattr(self, "_r52_pool_wedged", False) and not _r60_skip_pool:
             _r60_wedged_at = getattr(self, "_r52_pool_wedged_at", None)
             if _r60_wedged_at is not None and (time.monotonic() - _r60_wedged_at) < _R60_POOL_RETRY_S:
                 logger.warning(f"[R60] pool wedged (age {time.monotonic() - _r60_wedged_at:.0f}s) - skipping pool wait for maze size={size} seed={str(seed_hex)[:16]}, in-process fallback directly")
@@ -19061,7 +19097,7 @@ class P2PNode:
             _tv0 = time.time()
             ok = await asyncio.wait_for(
                 self.node.verify_block_proof(tip, _snap_att=_snap_att),
-                timeout=SNAPSHOT_TIP_VERIFY_TIMEOUT)
+                timeout=(600 if getattr(self.node.consensus, '_pool_disabled', False) else SNAPSHOT_TIP_VERIFY_TIMEOUT))
             logger.info(f"[Sync] tip verify block {H} took {time.time() - _tv0:.1f}s")
         except asyncio.TimeoutError:
             logger.warning(f"[R66] Snapshot tip verify block {H} timed out after {SNAPSHOT_TIP_VERIFY_TIMEOUT}s - rejecting snapshot, caller falls back to block sync")
