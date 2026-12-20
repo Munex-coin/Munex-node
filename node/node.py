@@ -12307,8 +12307,19 @@ class PoSWConsensus:
         block bytes already in hand. maze_updates and
         attestation_proof entries each name a new maze and, when
         caught_at_nonce is set, the parent maze they grew from."""
+        # SEAL-STALL-3: mirror verify_block_proof exactly -- it
+        # regenerates ONLY the last maze_update per miner_id (plus
+        # attestation_proof entries, each checked). Collecting every
+        # pending step flooded the pool with obsolete giant mazes
+        # (log 2026-12-21: 152 keys sizes to 67 for a block whose
+        # verify needed ~16 keys sizes 12-15; signed block then
+        # waited on pre-warm of mazes verify never touches).
+        _last_by_miner = {}
+        for _u in (block.get("maze_updates") or []):
+            if isinstance(_u, dict) and _u.get("miner_id"):
+                _last_by_miner[_u["miner_id"]] = _u
         _keys = set()
-        for _src in (block.get("maze_updates") or [], block.get("attestation_proof") or []):
+        for _src in (list(_last_by_miner.values()), block.get("attestation_proof") or []):
             for _entry in _src:
                 if not isinstance(_entry, dict):
                     continue
@@ -12480,6 +12491,9 @@ class PoSWConsensus:
             logger.info(f"[POOL] pre-warm fallback done: {len(_fb_keys)} key(s) took {time.monotonic() - _fb_t0:.1f}s")
             return
             return
+        # SEAL-STALL-3: smallest first -- a giant key must not head
+        # the pool queue ahead of the small keys verify needs first.
+        _keys = sorted(_keys, key=lambda k: int(k[1]))
         if len(_keys) > 64:
             logger.info(f"[POOL] pre-warm batch capped 64/{len(_keys)} keys, rest generated on demand")
             _keys = _keys[:64]
@@ -13510,7 +13524,7 @@ class PoSWConsensus:
                 _sv_cold2 = [k for k in _sv_keys2 if k not in self._maze_cache]
                 if _sv_cold2:
                     logger.info(f"[SEAL-STALL-2] block {block_id}: awaiting pre-warm {len(_sv_cold2)} cold key(s) sizes={sorted(int(k[1]) for k in _sv_cold2)}")
-                    await self._prewarm_mazes(_sv_keys2, timeout=240)
+                    await self._prewarm_mazes(_sv_keys2, timeout=90)
             except Exception as _sv_pw2_e:
                 logger.warning(f"[SEAL-STALL-2] pre-warm await failed block {block_id}: {_sv_pw2_e} - verifying anyway")
             # Cap 600s (was unbounded originally; 150s aborted seals
@@ -15110,7 +15124,33 @@ class PoSWConsensus:
                     "_seal_wallet": _seal_wallet,
                     "_seal_pre_bal": _seal_pre_bal,
                 }
-                signed_block = await asyncio.wait_for(future, timeout=60)
+                # SEAL-STALL-3: if the winner reconnects during the
+                # wait (new websocket object), re-deliver produce_block
+                # on the new socket instead of timing out on a dead
+                # channel (log 2026-12-21: 2 of 3 winners lost this
+                # way). Same 60s total deadline, same future.
+                _ss3_deadline = time.monotonic() + 60
+                while True:
+                    _ss3_left = _ss3_deadline - time.monotonic()
+                    if _ss3_left <= 0:
+                        raise asyncio.TimeoutError()
+                    try:
+                        signed_block = await asyncio.wait_for(asyncio.shield(future), timeout=min(2.0, _ss3_left))
+                        break
+                    except asyncio.TimeoutError:
+                        if _r50_foreign_winner:
+                            continue
+                        _ss3_cur_ws = self.node.miner_websockets.get(winner_miner_id)
+                        if _ss3_cur_ws is not None and _ss3_cur_ws is not _r49_send_ws:
+                            logger.info(f"[SEAL-STALL-3] winner {winner_miner_id[:16]} reconnected during signing wait block {block_id} - re-delivering produce_block")
+                            _r49_send_ws = _ss3_cur_ws
+                            await self.node.send_to_miner(winner_miner_id, {
+                                "type": "produce_block",
+                                "block": unsigned_block,
+                                "pending_txs": [tx['tx_hash'] for tx in executed_txs],
+                                "prev_hash": prev_hash,
+                                "height": block_id,
+                            })
                 self.node._block_sign_futures.pop(winner_miner_id, None)
                 self.node._late_sign_hold.pop(block_id, None)
                 stripped = {k: v for k, v in signed_block.items() if k not in CONSENSUS_EXCLUDED_FIELDS}
@@ -27821,6 +27861,13 @@ class MicroCoreNode:
                                     _ws_sess["reply_drop_n"] = _ws_sess.get("reply_drop_n", 0) + 1
                                     if _ws_sess["reply_drop_n"] == 1:
                                         logger.debug(f"[WS] Reply to disconnected miner dropped: {e}")
+                            elif isinstance(e, TimeoutError) and "pool-only" in str(e):
+                                # SEAL-STALL-3: see maze_move slow_down.
+                                logger.warning(f"[WS] Handler slow_down (oversize gen): {e}")
+                                try:
+                                    await ws.send_json({"type": "slow_down", "message": "Maze generating, retry shortly", "retry_after_ms": 5000})
+                                except Exception:
+                                    pass
                             else:
                                 if not self._shutdown_flag:
                                     logger.error(f"[WS] Handler error: {e}", exc_info=True)
@@ -29871,6 +29918,22 @@ class MicroCoreNode:
                         # error. Log transport failures at DEBUG.
                         if isinstance(e, (ConnectionResetError, BrokenPipeError)) or "Cannot write to closing transport" in str(e):
                             logger.debug(f"[WS] maze_move task send failed, transport closing: {e}")
+                        elif isinstance(e, TimeoutError) and "pool-only" in str(e):
+                            # SEAL-STALL-3: oversize maze still generating
+                            # in pool. An "error" reply made miners
+                            # reconnect, killing produce_block delivery
+                            # for the winner (log 2026-12-21: 2 winners
+                            # lost this way). slow_down = wait, retry.
+                            logger.warning(f"[WS] maze_move slow_down (oversize gen): {e}")
+                            if not ws.closed:
+                                try:
+                                    await ws.send_json({"type": "slow_down", "message": "Maze generating, retry shortly", "retry_after_ms": 5000})
+                                except Exception:
+                                    pass
+                            _cur = self.consensus._inflight_moves.get(miner_id)
+                            if _cur is not None and _cur <= _my_started:
+                                self.consensus._inflight_moves.pop(miner_id, None)
+                            return
                         else:
                             logger.error(f"[WS] maze_move task error: {e}", exc_info=True)
                         if not ws.closed:
