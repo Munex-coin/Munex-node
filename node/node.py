@@ -12529,8 +12529,22 @@ class PoSWConsensus:
                 _mine.append(_k)
             _futures.append(_f)
 
+        # SEAL-STALL-4: pool futures submitted by this call. A
+        # gather timeout does not cancel executor work -- it keeps
+        # running in the pool -- but the old code resolved/popped
+        # the single-flight claim on timeout and discarded the
+        # result when it landed, so every seal round re-submitted
+        # the same 60 giant keys behind their own duplicates
+        # (log __11: 18 pre-warm starts, overlapping batches).
+        # Now the claim is held until the pool future actually
+        # completes, and its completion stores the maze in cache
+        # and resolves the claim (epoch-safe single-flight).
+        _ss4_pool_futs = {}
         def _r37_resolve_mine():
             for _k in _mine:
+                _pf = _ss4_pool_futs.get(_k)
+                if _pf is not None and not _pf.done():
+                    continue
                 _f = self._prewarm_inflight.pop(_k, None)
                 if _f is not None and not _f.done():
                     _f.set_result(None)
@@ -12543,9 +12557,26 @@ class PoSWConsensus:
                 _r37_resolve_mine()
                 return
             _loop = asyncio.get_running_loop()
+            def _ss4_store(_k, _pf):
+                _ss4_pool_futs.pop(_k, None)
+                try:
+                    if not _pf.cancelled() and _pf.exception() is None:
+                        _key2, _sparse = _pf.result()
+                        if len(self._maze_cache) >= self._maze_cache_max:
+                            self._maze_cache.popitem(last=False)
+                        self._maze_cache[_key2] = _sparse
+                except Exception:
+                    pass
+                _f = self._prewarm_inflight.pop(_k, None)
+                if _f is not None and not _f.done():
+                    _f.set_result(None)
             try:
+                for _k in _mine:
+                    _pf = _loop.run_in_executor(_pool, _maze_gen_worker, _k)
+                    _ss4_pool_futs[_k] = _pf
+                    _pf.add_done_callback(lambda _pf2, _k2=_k: _ss4_store(_k2, _pf2))
                 _results = await asyncio.wait_for(asyncio.gather(
-                    *[_loop.run_in_executor(_pool, _maze_gen_worker, _k) for _k in _mine],
+                    *[_ss4_pool_futs[_k] for _k in _mine],
                     return_exceptions=True), timeout=_r66_cap)
             except asyncio.TimeoutError:
                 # R59: the pool never delivered (wedged pool) - the
@@ -12689,7 +12720,7 @@ class PoSWConsensus:
         if _exc is not None:
             logger.warning(f"[R37] background pre-warm failed ({_exc}) - verify will use the pool single-flight, then in-process")
 
-    async def _ensure_maze_cached(self, seed_hex, size, density_ppm, turb_ppm, urgent=False):
+    async def _ensure_maze_cached(self, seed_hex, size, density_ppm, turb_ppm, urgent=False, wait_pool=False):
         # WINLAG-4: async single-flight. Concurrent callers for the
         # same key (verify + awaited pre-warm + production) share one
         # generation instead of each queueing a separate fallback-gate
@@ -12704,7 +12735,7 @@ class PoSWConsensus:
         _task = _inflight.get(_key)
         if _task is None or _task.done():
             _task = asyncio.create_task(
-                self._ensure_maze_cached_inner(seed_hex, size, density_ppm, turb_ppm, urgent=urgent))
+                self._ensure_maze_cached_inner(seed_hex, size, density_ppm, turb_ppm, urgent=urgent, wait_pool=wait_pool))
             _inflight[_key] = _task
             def _clear(_t, _k=_key, _d=_inflight):
                 if _d.get(_k) is _t:
@@ -12712,7 +12743,7 @@ class PoSWConsensus:
             _task.add_done_callback(_clear)
         return await asyncio.shield(_task)
 
-    async def _ensure_maze_cached_inner(self, seed_hex, size, density_ppm, turb_ppm, urgent=False):
+    async def _ensure_maze_cached_inner(self, seed_hex, size, density_ppm, turb_ppm, urgent=False, wait_pool=False):
         """R37 (F3): return the maze for a (seed, size, density, turb)
         key, generating it in the process pool - single-flight with
         the import-path pre-warm - when it is not cached yet. Falls
@@ -12837,8 +12868,26 @@ class PoSWConsensus:
         if size > 30:
             # SEAL-STALL: size>30 in-process gen is GIL-bound minutes
             # (live size60: 677-1752s) and chokes moves/seal. Pool-only
-            # for oversize; caller fails this round, ghost shrink and
-            # rank escalation recover. No size cap on mining itself.
+            # for oversize; move callers fail this round (slow_down),
+            # ghost shrink and rank escalation recover. No size cap
+            # on mining itself.
+            # SEAL-STALL-4: verify callers (wait_pool=True) must NOT
+            # refuse -- refusal made verify_block_proof return False
+            # for a valid block carrying an offline giant update
+            # (seed 2369 self-verify, log __11), and a follower would
+            # reject the same block on import. Verify waits on the
+            # shielded pool generation instead (bounded 1800s; the
+            # pool task keeps running and fills the cache either way).
+            if wait_pool and not _r60_skip_pool:
+                try:
+                    await asyncio.wait_for(asyncio.shield(_r37_task), timeout=1800)
+                except Exception:
+                    pass
+                _cached = self._maze_cache.get(_key)
+                if _cached is not None:
+                    self._r52_pool_wedged = False
+                    self._pool_break_count = 0
+                    return _cached
             logger.warning(f"[SEAL-STALL] refusing in-process maze generation size={size} seed={str(seed_hex)[:16]} (pool-only oversize)")
             raise TimeoutError(f"SEAL-STALL: oversize maze size={size} pool-only, in-process generation refused")
         logger.warning(f"[R50-STAGE-TIME] last-resort in-process maze generation for size={size} seed={str(seed_hex)[:16]} (pool did not deliver; runs GIL-bound in the move executor)")
@@ -14479,6 +14528,55 @@ class PoSWConsensus:
             # the winner signed). Late updates stay pending for the
             # next block; mining/growth rules unchanged.
             _r70_pend_snap = list(self._pending_maze_updates or [])
+            # SEAL-STALL-4 (log 2026-12-21 __11, seed stuck 2369 on
+            # 2df08fe5): pending also carries updates for ~63 OFFLINE
+            # miners whose last maze ballooned to size 49-67 before
+            # the ghost fix. Verify regenerates the last update per
+            # miner, so one block needed 72 maze generations (25
+            # giant); pre-warm capped at 64 smallest and the size-50
+            # replay then hit the oversize in-process refusal --
+            # self-verify failed deterministically every round, rank
+            # escalation could not help. Producer policy only: defer
+            # pending updates whose LAST size is >30 for mazes that
+            # are not lottery candidates/winner this round. They stay
+            # pending (identity cleanup keeps them) and seal in a
+            # later block once the miner returns and ghost shrink
+            # brings the last size down, or the pool has generated
+            # the maze. Candidates/winner always seal their updates,
+            # so attestation/candidate resolution is unchanged.
+            # Verify rules unchanged; followers verify exactly the
+            # updates the block carries.
+            try:
+                _ss4_keep = set()
+                for _ss4_r in (candidate_rows or []):
+                    _ss4_keep.add(str(_ss4_r.get("maze_id", "") or ""))
+                    _ss4_keep.add(str(_ss4_r.get("minerid", "") or ""))
+                _ss4_keep.add(str(winner or ""))
+                _ss4_keep.add(str(winner_miner_id or ""))
+                _ss4_last = {}
+                for _ss4_u in _r70_pend_snap:
+                    if isinstance(_ss4_u, dict):
+                        _ss4_k = str(_ss4_u.get("maze_id") or _ss4_u.get("miner_id") or "")
+                        if _ss4_k:
+                            _ss4_last[_ss4_k] = _ss4_u
+                _ss4_defer = set()
+                for _ss4_k, _ss4_u in _ss4_last.items():
+                    _ss4_sz = _valid_maze_size(_ss4_u.get("new_size"))
+                    if _ss4_sz is not None and _ss4_sz > 30 and _ss4_k not in _ss4_keep and str(_ss4_u.get("miner_id") or "") not in _ss4_keep:
+                        _ss4_defer.add(_ss4_k)
+                if _ss4_defer:
+                    _ss4_before = len(_r70_pend_snap)
+                    _r70_pend_snap = [
+                        _ss4_u for _ss4_u in _r70_pend_snap
+                        if not (isinstance(_ss4_u, dict)
+                                and str(_ss4_u.get("maze_id") or _ss4_u.get("miner_id") or "") in _ss4_defer)]
+                    logger.warning(
+                        f"[SEAL-STALL-4] block {block_id}: deferred "
+                        f"{_ss4_before - len(_r70_pend_snap)} pending update(s) for "
+                        f"{len(_ss4_defer)} offline giant maze(s) last size>30 "
+                        f"(verify would regenerate them); they stay pending")
+            except Exception as _ss4_e:
+                logger.warning(f"[SEAL-STALL-4] deferral failed ({_ss4_e}) - sealing with full pending")
             _seal_sizes = {}
             try:
                 for _r in (await self.maze_repo.get_all() or []):
@@ -15130,6 +15228,7 @@ class PoSWConsensus:
                 # channel (log 2026-12-21: 2 of 3 winners lost this
                 # way). Same 60s total deadline, same future.
                 _ss3_deadline = time.monotonic() + 60
+                _ss4_winner_reconnected = False
                 while True:
                     _ss3_left = _ss3_deadline - time.monotonic()
                     if _ss3_left <= 0:
@@ -15144,6 +15243,7 @@ class PoSWConsensus:
                         if _ss3_cur_ws is not None and _ss3_cur_ws is not _r49_send_ws:
                             logger.info(f"[SEAL-STALL-3] winner {winner_miner_id[:16]} reconnected during signing wait block {block_id} - re-delivering produce_block")
                             _r49_send_ws = _ss3_cur_ws
+                            _ss4_winner_reconnected = True
                             await self.node.send_to_miner(winner_miner_id, {
                                 "type": "produce_block",
                                 "block": unsigned_block,
@@ -15200,6 +15300,13 @@ class PoSWConsensus:
                         _r49_dead_reason = "no websocket for winner at timeout (socket gone)"
                     elif _r49_cur_ws is not _r49_send_ws:
                         _r49_dead_reason = "winner reconnected during the wait (websocket object replaced)"
+                    elif _ss4_winner_reconnected:
+                        # SEAL-STALL-4: redelivery updated _r49_send_ws,
+                        # hiding the replaced-socket evidence R49 uses;
+                        # a winner whose channel died mid-wait (log
+                        # __11: reconnected, then slashed for refusal)
+                        # is a delivery failure, not a refusal.
+                        _r49_dead_reason = "winner reconnected during the wait (delivery channel died, produce_block re-delivered)"
                     elif self.node._miner_ws_transport_dead(_r49_cur_ws):
                         _r49_dead_reason = "current socket provably dead (transport closing)"
                 if _r49_dead_reason:
@@ -18972,6 +19079,16 @@ class P2PNode:
                    or str(p2p_cfg.get("registry_url") or "").strip()
                    or str(node_cfg.get("registry_url") or "").strip()
                    or REGISTRY_DEFAULT_URL)
+            # SEAL-STALL-4: migrate stale registry URLs written into
+            # config.yaml by older builds (seed log __11: wrong
+            # workers.dev account + trailing /nodes, announce POST
+            # 404 and discovery GET /nodes/nodes 404 every cycle).
+            # The node migrates its own config values in code; the
+            # runner is never asked to hand-edit config.yaml.
+            if "munex-registry.animax-plorer22.workers.dev" in url:
+                url = REGISTRY_DEFAULT_URL
+            elif url.rstrip("/").endswith("/nodes"):
+                url = url.rstrip("/")[: -len("/nodes")] + "/register"
             if not _registry_url_ok(url):
                 logger.warning(f"[REGISTRY] refusing registry URL {url!r}: must be https "
                                f"(http only to loopback); announce disabled this cycle")
@@ -23031,7 +23148,7 @@ class MicroCoreNode:
                     # R37 (F3): pool single-flight (see _ensure_maze_cached)
                     # - verify no longer generates in-process first.
                     test_maze = await self.consensus._ensure_maze_cached(
-                        seed, new_size, new_density, new_turbulence)
+                        seed, new_size, new_density, new_turbulence, wait_pool=True)
                     # R62: maze-root keccak off the event loop (see Edit 8 header).
                     expected_root = await asyncio.get_running_loop().run_in_executor(
                         self.consensus._move_executor, self.consensus._calculate_maze_root, test_maze)
@@ -23082,7 +23199,7 @@ class MicroCoreNode:
                 try:
                     # R37 (F3): pool single-flight (see _ensure_maze_cached).
                     parent_maze = await self.consensus._ensure_maze_cached(
-                        parent_seed, parent_size, parent_density, parent_turbulence)
+                        parent_seed, parent_size, parent_density, parent_turbulence, wait_pool=True)
                     # R62: maze-root keccak off the event loop (see Edit 8 header).
                     actual_parent_root = await asyncio.get_running_loop().run_in_executor(
                         self.consensus._move_executor, self.consensus._calculate_maze_root, parent_maze)
@@ -23170,7 +23287,7 @@ class MicroCoreNode:
                 try:
                     # R37 (F3): pool single-flight (see _ensure_maze_cached).
                     _ptest = await self.consensus._ensure_maze_cached(
-                        _pseed, _psz, _pdens, _pturb)
+                        _pseed, _psz, _pdens, _pturb, wait_pool=True)
                     # R62: maze-root keccak off the event loop (see Edit 8 header).
                     _pexp = await asyncio.get_running_loop().run_in_executor(
                         self.consensus._move_executor, self.consensus._calculate_maze_root, _ptest)
@@ -23206,7 +23323,7 @@ class MicroCoreNode:
                 try:
                     # R37 (F3): pool single-flight (see _ensure_maze_cached).
                     _pparent = await self.consensus._ensure_maze_cached(
-                        _pps, _ppsz_v, _ppd, _ppt)
+                        _pps, _ppsz_v, _ppd, _ppt, wait_pool=True)
                     # R62: maze-root keccak off the event loop (see Edit 8 header).
                     _pactual = await asyncio.get_running_loop().run_in_executor(
                         self.consensus._move_executor, self.consensus._calculate_maze_root, _pparent)
