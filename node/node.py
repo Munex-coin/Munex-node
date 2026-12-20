@@ -79,6 +79,13 @@ def _auto_install_enabled(config=None) -> bool:
 
 def _ensure_dependencies() -> None:
     import os, sys
+    # WINLAG-1: only the real entry point ensures dependencies. A spawn
+    # pool child re-imports this module as __mp_main__; the parent has
+    # already ensured deps, and a child must never prompt on stdin
+    # (invalid console handle on Windows -> child dies, pool breaks)
+    # or run pip. Importing node as a library likewise must not prompt.
+    if __name__ != "__main__":
+        return
     if os.environ.get("MCX_SKIP_AUTO_INSTALL", "").strip().lower() in ("1", "true", "yes", "on"):
         print("[MCX] Dependency auto-install skipped (environment override).", file=sys.stderr)
         return
@@ -114,8 +121,10 @@ def _ensure_dependencies() -> None:
     if not missing:
         return
     try:
+        if not sys.stdin.isatty():
+            raise EOFError
         ans = input("[MCX] Install missing Python packages now? (y/n): ").strip().lower()
-    except EOFError:
+    except (EOFError, OSError):
         if False:
             ans = "y"
         else:
@@ -257,6 +266,18 @@ except ImportError:
         k = Crypto.Hash.keccak.new(digest_bits=256)
         k.update(data)
         return k.digest()
+# WINLAG-2: direct pycryptodome keccak, bit-identical to eth_utils
+# keccak (verified against it at import; any mismatch/import failure
+# keeps eth_utils). Maze generation calls keccak ~4000x per maze via
+# ConsensusRng, so the eth_utils wrapper overhead is material.
+try:
+    from Crypto.Hash import keccak as _crypto_keccak
+    def _fast_keccak(data: bytes) -> bytes:
+        return _crypto_keccak.new(digest_bits=256, data=data).digest()
+    if _fast_keccak(b"MCX-WINLAG-KECCAK-CHECK") == eth_keccak(b"MCX-WINLAG-KECCAK-CHECK"):
+        eth_keccak = _fast_keccak
+except Exception:
+    pass
 try:
     from eth_account import Account
 except ImportError:
@@ -11143,11 +11164,19 @@ class PoSWConsensus:
         self._r48_maze_pool_warmed = False
 
         self._maze_cache: OrderedDict = OrderedDict()
-        self._maze_cache_max = 256
+        self._maze_cache_max = 512  # WINLAG: ~8 blocks of candidate keys; 256 thrashed
         # R31 (F11): the maze pre-warm process pool, created
         # lazily by _get_maze_pool (None until first use).
         self._maze_pool = None
         self._pool_disabled = False
+        # WINLAG-3: a broken pool is disabled for a cooldown, not for
+        # the whole run (permanent disable serialised all maze
+        # generation through the GIL gate and the node fell behind
+        # 50 s blocks forever). Workers halve per consecutive break.
+        self._pool_disabled_until = 0.0
+        self._pool_break_count = 0
+        self._pool_workers = 2 if sys.platform == "win32" else 4
+        self._ensure_inflight = {}
         self._pool_broken_logged = False
         # R37 (F1): single-flight pre-warm - one in-flight pool
         # generation per cache key, shared by all waiters (the
@@ -11416,11 +11445,12 @@ class PoSWConsensus:
 
     def _calculate_maze_root(self, maze) -> str:
         if isinstance(maze, SparseMaze):
-            flat = bytearray()
-            for z in range(maze.size):
-                for y in range(maze.size):
-                    for x in range(maze.size):
-                        flat.append(1 if (x, y, z) in maze.walls else 0)
+            # WINLAG-2: same flat bytes, built from the wall set
+            # instead of a set lookup per cell (bit-identical root).
+            _sz = maze.size
+            flat = bytearray(_sz * _sz * _sz)
+            for (_x, _y, _z) in maze.walls:
+                flat[(_z * _sz + _y) * _sz + _x] = 1
         else:
             flat = bytearray()
             for z in range(len(maze)):
@@ -12153,8 +12183,24 @@ class PoSWConsensus:
     def _pool_is_broken_error(self, exc):
         return isinstance(exc, BrokenProcessPool) or "child process terminated abruptly" in str(exc) or "cannot schedule new futures after shutdown" in str(exc) or "process pool is not usable" in str(exc)
 
+    def _pool_is_disabled(self):
+        # WINLAG-3: cooldown, not permanent. After it expires the next
+        # _get_maze_pool rebuilds with fewer workers; a delivery resets
+        # the break count (see _ensure_maze_cached / _prewarm_mazes).
+        if not getattr(self, "_pool_disabled", False):
+            return False
+        if time.monotonic() >= getattr(self, "_pool_disabled_until", 0.0):
+            self._pool_disabled = False
+            self._r52_pool_wedged = False
+            logger.warning(f"[POOL] pool cooldown over - retrying process pool with {getattr(self, '_pool_workers', 2)} worker(s)")
+            return False
+        return True
+
     def _disable_maze_pool(self, reason):
         self._pool_disabled = True
+        self._pool_disabled_until = time.monotonic() + 120.0
+        self._pool_break_count = int(getattr(self, "_pool_break_count", 0) or 0) + 1
+        self._pool_workers = max(1, int(getattr(self, "_pool_workers", 2) or 2) // 2) if self._pool_break_count > 1 else int(getattr(self, "_pool_workers", 2) or 2)
         self._r52_pool_wedged = True
         self._r52_pool_wedged_at = time.monotonic()
         old = getattr(self, "_maze_pool", None)
@@ -12162,9 +12208,7 @@ class PoSWConsensus:
         if old is not None:
             try: old.shutdown(wait=False, cancel_futures=True)
             except Exception: pass
-        if not getattr(self, "_pool_broken_logged", False):
-            self._pool_broken_logged = True
-            logger.warning(f"[POOL] process pool broken ({reason}) - disabled for this run, maze generation in-process, no pool retries")
+        logger.warning(f"[POOL] process pool broken ({reason}) - disabled 120s (break #{self._pool_break_count}), maze generation in-process meanwhile, pool retries after cooldown with {self._pool_workers} worker(s)")
 
     def _get_maze_pool(self):
         """R31 (F11): the maze pre-warm process pool, created
@@ -12179,7 +12223,7 @@ class PoSWConsensus:
         # rebuild-storm. The old pool is shut down without waiting;
         # _prewarm tasks still pending on it fail into their own
         # fallback (in-process), they do not hang.
-        if getattr(self, "_pool_disabled", False):
+        if self._pool_is_disabled():
             return None
         if getattr(self, "_r52_pool_wedged", False):
             _r52_now = time.monotonic()
@@ -12200,7 +12244,10 @@ class PoSWConsensus:
                     self._maze_pool = None
                 logger.warning("[R52] maze pool wedged - rebuilding (fresh workers)")
         if getattr(self, "_maze_pool", None) is None:
-            self._maze_pool = ProcessPoolExecutor(max_workers=4, mp_context=mp.get_context("spawn"))
+            # WINLAG-1: spawn children inherit this; they must never
+            # prompt for / install dependencies (see _ensure_dependencies).
+            os.environ.setdefault("MCX_SKIP_AUTO_INSTALL", "1")
+            self._maze_pool = ProcessPoolExecutor(max_workers=max(1, int(getattr(self, "_pool_workers", 4) or 4)), mp_context=mp.get_context("spawn"))
         return self._maze_pool
 
     async def _warm_maze_pool(self):
@@ -12227,17 +12274,25 @@ class PoSWConsensus:
                 return
             _loop = asyncio.get_running_loop()
             _t0 = time.monotonic()
-            await asyncio.gather(
+            _nw = max(1, int(getattr(self, "_pool_workers", 4) or 4))
+            _warm_results = await asyncio.gather(
                 *[_loop.run_in_executor(
                     _pool, _maze_gen_worker,
                     (f"{_i:02x}" * 32, 6, 500000, 100000))
-                  for _i in range(4)],
+                  for _i in range(_nw)],
                 return_exceptions=True)
-            logger.info(f"[R48] maze pool warmed: 4 workers in {time.monotonic() - _t0:.1f}s")
+            _warm_errs = [_r for _r in _warm_results if isinstance(_r, BaseException)]
+            if _warm_errs:
+                # WINLAG-3: do not log "warmed" for a dead pool.
+                if any(self._pool_is_broken_error(_e) for _e in _warm_errs):
+                    self._disable_maze_pool(_warm_errs[0])
+                logger.warning(f"[R48] maze pool warm-up FAILED ({_warm_errs[0]}) after {time.monotonic() - _t0:.1f}s - in-process fallback meanwhile")
+            else:
+                logger.info(f"[R48] maze pool warmed: {_nw} workers in {time.monotonic() - _t0:.1f}s")
         except Exception as _e:
             logger.warning(f"[R48] maze pool warm-up failed ({_e}) - first real use still creates the pool lazily")
 
-    async def _prewarm_mazes(self, keys, timeout=None):
+    async def _prewarm_mazes(self, keys, timeout=None, fallback_ok=False):
         """R31 (F11): generate the mazes verify will need,
         concurrently in the process pool, and put them in
         _maze_cache. Keys already cached are skipped.
@@ -12254,7 +12309,29 @@ class PoSWConsensus:
         slow generation can delay one block's verify but can never
         park the whole import behind a batch of mazes."""
         _keys = [k for k in (keys or []) if k not in self._maze_cache]
-        if not _keys or getattr(self, "_pool_disabled", False):
+        if not _keys:
+            return
+        if self._pool_is_disabled():
+            # WINLAG-4: awaited pre-warm (next-block import / snapshot
+            # tip) must not silently do nothing while the pool is down:
+            # generate through the serial fallback gate ahead of verify,
+            # largest first, single-flight with verify's own _ensure
+            # calls. Background pre-warm stays off in fallback mode so
+            # future-block keys cannot flood the gate ahead of the tip.
+            if not fallback_ok:
+                return
+            _fb_keys = sorted(_keys, key=lambda k: -int(k[1]))[:64]
+            _fb_cap = float(timeout) if timeout else float(_R59_INPROCESS_GEN_CAP_S)
+            _fb_t0 = time.monotonic()
+            logger.info(f"[POOL] pre-warm fallback (pool disabled): {len(_fb_keys)} key(s) via in-process gate")
+            try:
+                await asyncio.wait_for(asyncio.gather(
+                    *[self._ensure_maze_cached(k[0], k[1], k[2], k[3]) for k in _fb_keys],
+                    return_exceptions=True), timeout=_fb_cap)
+            except asyncio.TimeoutError:
+                logger.warning(f"[POOL] pre-warm fallback still running after {_fb_cap:.0f}s ({len(_fb_keys)} key(s)) - verify shares the same single-flight generations")
+            logger.info(f"[POOL] pre-warm fallback done: {len(_fb_keys)} key(s) took {time.monotonic() - _fb_t0:.1f}s")
+            return
             return
         if len(_keys) > 64:
             logger.info(f"[POOL] pre-warm batch capped 64/{len(_keys)} keys, rest generated on demand")
@@ -12296,8 +12373,14 @@ class PoSWConsensus:
                 _f = self._prewarm_inflight.pop(_k, None)
                 if _f is not None and not _f.done():
                     _f.set_result(None)
+        # WINLAG-4: largest mazes first (LPT) so parallel workers do
+        # not leave one big maze as the tail while others idle.
+        _mine.sort(key=lambda k: -int(k[1]))
         try:
             _pool = self._get_maze_pool()
+            if _pool is None:
+                _r37_resolve_mine()
+                return
             _loop = asyncio.get_running_loop()
             try:
                 _results = await asyncio.wait_for(asyncio.gather(
@@ -12446,6 +12529,29 @@ class PoSWConsensus:
             logger.warning(f"[R37] background pre-warm failed ({_exc}) - verify will use the pool single-flight, then in-process")
 
     async def _ensure_maze_cached(self, seed_hex, size, density_ppm, turb_ppm, urgent=False):
+        # WINLAG-4: async single-flight. Concurrent callers for the
+        # same key (verify + awaited pre-warm + production) share one
+        # generation instead of each queueing a separate fallback-gate
+        # slot for the same maze. Same maze bytes; scheduling only.
+        _key = (seed_hex, size, density_ppm, turb_ppm)
+        _cached = self._maze_cache.get(_key)
+        if _cached is not None:
+            return _cached
+        _inflight = getattr(self, "_ensure_inflight", None)
+        if _inflight is None:
+            _inflight = self._ensure_inflight = {}
+        _task = _inflight.get(_key)
+        if _task is None or _task.done():
+            _task = asyncio.create_task(
+                self._ensure_maze_cached_inner(seed_hex, size, density_ppm, turb_ppm, urgent=urgent))
+            _inflight[_key] = _task
+            def _clear(_t, _k=_key, _d=_inflight):
+                if _d.get(_k) is _t:
+                    _d.pop(_k, None)
+            _task.add_done_callback(_clear)
+        return await asyncio.shield(_task)
+
+    async def _ensure_maze_cached_inner(self, seed_hex, size, density_ppm, turb_ppm, urgent=False):
         """R37 (F3): return the maze for a (seed, size, density, turb)
         key, generating it in the process pool - single-flight with
         the import-path pre-warm - when it is not cached yet. Falls
@@ -12477,7 +12583,7 @@ class PoSWConsensus:
         # fallback. The wedge is cleared only when the pool actually
         # delivers a maze, so a rebuilt pool that dies again does not
         # re-arm the wait; after the cooldown the pool is retried.
-        _r60_skip_pool = bool(getattr(self, "_pool_disabled", False))
+        _r60_skip_pool = self._pool_is_disabled()
         if getattr(self, "_r52_pool_wedged", False) and not _r60_skip_pool:
             _r60_wedged_at = getattr(self, "_r52_pool_wedged_at", None)
             if _r60_wedged_at is not None and (time.monotonic() - _r60_wedged_at) < _R60_POOL_RETRY_S:
@@ -12541,6 +12647,7 @@ class PoSWConsensus:
             # (it skips the wait), so this only fires on a real one.
             if not _r60_skip_pool:
                 self._r52_pool_wedged = False
+                self._pool_break_count = 0
             return _cached
         if _r48_pool_timed_out:
             # R48 (F1): second stage - keep waiting on the pool.
@@ -12564,6 +12671,7 @@ class PoSWConsensus:
                 # R60: the pool delivered on the second-stage wait -
                 # it is healthy again, clear the wedge.
                 self._r52_pool_wedged = False
+                self._pool_break_count = 0
                 return _cached
         logger.warning(f"[R50-STAGE-TIME] last-resort in-process maze generation for size={size} seed={str(seed_hex)[:16]} (pool did not deliver; runs GIL-bound in the move executor)")
         _loop = asyncio.get_running_loop()
@@ -18633,7 +18741,13 @@ class P2PNode:
                 await asyncio.sleep(5.0 + random.uniform(0.5, 2.0))
             else:
                 interval = self.config_discovery_interval if hasattr(self, "config_discovery_interval") else DISCOVERY_INTERVAL
-                await asyncio.sleep(interval)
+                # WINLAG-7: wake early if the last peer drops, instead
+                # of waiting out the full discovery interval (300 s)
+                # with peers=0 before redialling bootstrap.
+                _slept = 0.0
+                while _slept < interval and len(self.peers) > 0 and not self._discovery_stop.is_set():
+                    await asyncio.sleep(min(5.0, interval - _slept))
+                    _slept += 5.0
 
     async def _heartbeat_loop(self):
         while not self._discovery_stop.is_set():
@@ -19043,6 +19157,25 @@ class P2PNode:
             return f"tip cross-check: snapshot tip {H} is {_qh - H} blocks behind quorum tip {_qh} (stale)"
         return None
 
+    async def _rollback_snapshot_added(self, added):
+        # WINLAG-6: deleting the stored history/tip is not enough.
+        # While the snapshot was applying, a concurrent _load_state
+        # replay can advance in-memory height/last_hash to the
+        # snapshot tip; after rollback those ancestors are gone, so
+        # every forward import then fails the timestamp median check
+        # with M=0.0 forever (live 2026-12-20: height stuck at 2003,
+        # block 2003 rejected 244x). Reload state from the DB so
+        # height/last_hash match what is actually stored.
+        for bid in added:
+            try:
+                await self.node.db.execute_dml("DELETE FROM blocks WHERE id = ?" if self.node.db.db_type == "sqlite" else "DELETE FROM blocks WHERE id = $1", bid)
+            except Exception:
+                pass
+        try:
+            await self.node._load_state()
+        except Exception as _e:
+            logger.warning(f"[Sync] Snapshot rollback state reload failed ({_e}) - height may be stale until restart")
+
     async def _apply_snapshot_response(self, resp: Dict, peer: EncryptedPeer) -> bool:
         """R20: apply a VERIFIED snapshot response. Order (the
         last-100 fetch runs BEFORE verify_block_proof, because the
@@ -19071,11 +19204,7 @@ class P2PNode:
                 added.append(H)
         except Exception as e:
             logger.warning(f"[Sync] Snapshot sync rejected: storing history/tip failed: {e}")
-            for bid in added:
-                try:
-                    await self.node.db.execute_dml("DELETE FROM blocks WHERE id = ?" if self.node.db.db_type == "sqlite" else "DELETE FROM blocks WHERE id = $1", bid)
-                except Exception:
-                    pass
+            await self._rollback_snapshot_added(added)
             return False
         # R21o: verify_block_proof returns a plain bool; the
         # R20 apply code unpacked it as (ok, reason) and raised
@@ -19092,48 +19221,32 @@ class P2PNode:
             # to in-process generation for cold keys.
             await self.node.consensus._prewarm_mazes(
                 self.node.consensus._maze_keys_for_block(tip),
-                timeout=SNAPSHOT_PREWARM_TIMEOUT)
+                timeout=SNAPSHOT_PREWARM_TIMEOUT, fallback_ok=True)
             logger.info(f"[Verify] pre-warm snapshot tip block {H}: {time.time() - _pw0:.1f}s")
             _tv0 = time.time()
             ok = await asyncio.wait_for(
                 self.node.verify_block_proof(tip, _snap_att=_snap_att),
-                timeout=(600 if getattr(self.node.consensus, '_pool_disabled', False) else SNAPSHOT_TIP_VERIFY_TIMEOUT))
+                timeout=(600 if self.node.consensus._pool_is_disabled() else SNAPSHOT_TIP_VERIFY_TIMEOUT))
             logger.info(f"[Sync] tip verify block {H} took {time.time() - _tv0:.1f}s")
         except asyncio.TimeoutError:
-            logger.warning(f"[R66] Snapshot tip verify block {H} timed out after {SNAPSHOT_TIP_VERIFY_TIMEOUT}s - rejecting snapshot, caller falls back to block sync")
-            for bid in added:
-                try:
-                    await self.node.db.execute_dml("DELETE FROM blocks WHERE id = ?" if self.node.db.db_type == "sqlite" else "DELETE FROM blocks WHERE id = $1", bid)
-                except Exception:
-                    pass
+            logger.warning(f"[R66] Snapshot tip verify block {H} timed out after {600 if self.node.consensus._pool_is_disabled() else SNAPSHOT_TIP_VERIFY_TIMEOUT}s - rejecting snapshot, caller falls back to block sync")
+            await self._rollback_snapshot_added(added)
             return False
         except asyncio.CancelledError:
             # Attempt deadline cancelled us before state load:
             # remove stored history/tip so a later block sync does
             # not skip stored-but-unapplied blocks forever.
-            for bid in added:
-                try:
-                    await self.node.db.execute_dml("DELETE FROM blocks WHERE id = ?" if self.node.db.db_type == "sqlite" else "DELETE FROM blocks WHERE id = $1", bid)
-                except Exception:
-                    pass
+            await self._rollback_snapshot_added(added)
             raise
         if not ok:
             logger.warning(f"[Sync] Snapshot sync rejected: tip block {H} failed verify_block_proof")
-            for bid in added:
-                try:
-                    await self.node.db.execute_dml("DELETE FROM blocks WHERE id = ?" if self.node.db.db_type == "sqlite" else "DELETE FROM blocks WHERE id = $1", bid)
-                except Exception:
-                    pass
+            await self._rollback_snapshot_added(added)
             return False
         if not getattr(self.node, "genesis_hash", ""):
             self.node.genesis_hash = genesis_hash
         if not await self._load_state_snapshot(snapshot, H):
             logger.warning("[Sync] Snapshot sync rejected: state load failed")
-            for bid in added:
-                try:
-                    await self.node.db.execute_dml("DELETE FROM blocks WHERE id = ?" if self.node.db.db_type == "sqlite" else "DELETE FROM blocks WHERE id = $1", bid)
-                except Exception:
-                    pass
+            await self._rollback_snapshot_added(added)
             return False
         # R32: the served snapshot is the producer's SEAL-TIME snapshot,
         # whose mazeatt row for the tip winner is one block stale
@@ -19416,6 +19529,12 @@ class P2PNode:
             candidates = [p for p in peer_list if getattr(p, "address", None) != stuck_peer] or peer_list
             best_peer = max(candidates, key=lambda p: p.height)
             best_height = best_peer.height
+            # WINLAG-6: caught up (or ahead) - a stuck-cycle trip must
+            # not latch producing off forever after progress resumes
+            # via a path other than this loop's chunk import.
+            if best_height <= self.node.height and not self.node._producing_enabled and not self.node._shutdown_flag:
+                self.node._producing_enabled = True
+                logger.info("[Sync] Caught up to peer height - re-enabling block production.")
             if best_height == self.node.height:
                 # continue) never fetched the fork, so equal-height splits
                 _fh_start = max(0, self.node.height - 51)
@@ -19448,7 +19567,20 @@ class P2PNode:
             # Block sync verifies every block exactly as before, so
             # a corrupt block is rejected, never skipped; the stuck
             # logic below still retries snapshot as a rescue.
-            if gap > SNAPSHOT_SYNC_THRESHOLD:
+            # WINLAG-6: if the ancestor blocks verify needs are not
+            # in the DB (snapshot rollback / pruned gap), block sync
+            # can never pass the median-timestamp check (M=0.0) no
+            # matter how small the height gap looks - snapshot is
+            # the only path that can repair it.
+            _missing_ancestor = False
+            if self.node.height > MEDIAN_WINDOW_BLOCKS:
+                try:
+                    _missing_ancestor = await self.node.block_repo.get_by_id(self.node.height - 1) is None
+                except Exception:
+                    _missing_ancestor = False
+            if gap > SNAPSHOT_SYNC_THRESHOLD or _missing_ancestor:
+                if _missing_ancestor:
+                    logger.warning(f"[Sync] Ancestor block {self.node.height - 1} missing from DB at height {self.node.height} - forcing snapshot sync (block sync cannot verify)")
                 if await self._try_snapshot_sync(best_peer, peer_list):
                     logger.info("[Sync] Snapshot sync succeeded - resuming normal sync from the new tip")
                     continue
@@ -22807,7 +22939,7 @@ class MicroCoreNode:
         self._r49_prewarm_holder = what
         _t0 = time.monotonic()
         try:
-            _task = asyncio.create_task(self.consensus._prewarm_mazes(_keys))
+            _task = asyncio.create_task(self.consensus._prewarm_mazes(_keys, fallback_ok=True))
             self.consensus._prewarm_tasks.add(_task)
             _task.add_done_callback(self.consensus._prewarm_task_done)
             try:
@@ -22921,7 +23053,12 @@ class MicroCoreNode:
                     # a re-verified block still generates in-process
                     # via _ensure_maze_cached if its maze is cold.
                     try:
-                        if int(_b.get("id", -1)) > self.height:
+                        # WINLAG-5: background pre-warm only the next
+                        # two blocks. A 50-block batch carries ~3000
+                        # candidate keys; warming an arbitrary capped
+                        # subset of far-future mazes starved the tip
+                        # block's keys and thrashed the cache.
+                        if self.height < int(_b.get("id", -1)) <= self.height + 2:
                             _keys |= self.consensus._maze_keys_for_block(_b)
                     except Exception:
                         pass
@@ -22945,9 +23082,13 @@ class MicroCoreNode:
             for _b in (blocks_data or []):
                 if isinstance(_b, dict):
                     _r49_by_id.setdefault(int(_b.get("id", -1)), []).append(_b)
+            # WINLAG-5: await only the NEXT block's keys before the
+            # lock (was: every contiguous block in the batch, e.g. 14
+            # blocks / 470 keys). Later blocks are lookahead-warmed
+            # from inside the import while this block verifies.
             _r49_await = set()
             _r49_h = int(self.height)
-            while _r49_h in _r49_by_id:
+            if _r49_h in _r49_by_id:
                 for _b in _r49_by_id[_r49_h]:
                     _r49_await |= self.consensus._maze_keys_for_block(_b)
                 _r49_h += 1
@@ -23006,7 +23147,17 @@ class MicroCoreNode:
 
     async def _import_blocks_inner(self, blocks_data: List[Dict]):
         sorted_blocks = sorted(blocks_data, key=lambda x: x['id'])
-        for b in sorted_blocks:
+        for _bi, b in enumerate(sorted_blocks):
+            # WINLAG-5: pipeline - warm the next block's mazes in the
+            # background while this block verifies (pool mode; in
+            # fallback mode background pre-warm is a no-op and verify
+            # generates on demand through the gate, as before).
+            try:
+                if _bi + 1 < len(sorted_blocks) and int(sorted_blocks[_bi + 1].get("id", -1)) == int(b.get("id", -2)) + 1:
+                    self.consensus._prewarm_background(
+                        self.consensus._maze_keys_for_block(sorted_blocks[_bi + 1]))
+            except Exception:
+                pass
             existing = await self.block_repo.get_by_id(b['id'])
             if existing and existing.get('hash') == b.get('hash'):
                 continue
