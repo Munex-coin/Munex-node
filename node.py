@@ -1425,7 +1425,7 @@ _R49_FIX8B_SLICE_S = 2.0
 # under the global _sqlite_lock, so an unbounded tick is unbounded loop
 # time that grows with the eligible-maze count (live: 1-3 s early in the
 # log, 8-16 s later). 4 keeps a tick well under a second even at size 26.
-_R48_GHOST_TICK_MAX_MAZES = 4
+_R48_GHOST_TICK_MAX_MAZES = 16
 # R37 (F5): cap (seconds) on how long the sync loop defers its
 # snapshot fallback while an import/verify holds _import_lock.
 # Set from CONTENDED measurements, not solo ones. Run 7 (the
@@ -11869,6 +11869,8 @@ class PoSWConsensus:
                 self._ghost_frozen_target.pop(new_maze_id, None)
                 self._ghost_cycle.pop(new_maze_id, None)
                 self._ghost_cycle_idx.pop(new_maze_id, None)
+                self._r64_ghost_acc2.pop(new_maze_id, None)
+                self._ghost_step_nonce[new_maze_id] = move_nonce
                 if new_params["size"] > 5:
                     _new_ghost = (new_params["size"]-1, new_params["size"]-1, new_params["size"]-1) if new_spawn == (0,0,0) else (0, 0, 0)
                 else:
@@ -11926,6 +11928,43 @@ class PoSWConsensus:
                                 "turbulenceppm": restart_ev.get("turbulenceppm", 0),
                             }
                             _r30_ghost_update = ghost_update
+                    elif move_nonce % 5 == 0:
+                        # GHOST-FIX: tick-only chase (once/block, bound 4)
+                        # never caught fast miners: growth reset owed
+                        # steps before tick landed. Advance inline every
+                        # 5 moves with maze already in hand.
+                        _gate = self._ghost_step_nonce.get(maze_id, move_nonce - 5)
+                        _delta = max(0, move_nonce - _gate)
+                        if _delta:
+                            _gc = int(row.get("growthcount", 0) or 0)
+                            _steps = self._r64_ghost_steps_peek(maze_id, size, _gc, _delta)
+                            _path = await asyncio.get_running_loop().run_in_executor(
+                                self._move_executor, self._bfs_path, maze, size, ghost_pos, (nx, ny, nz))
+                            self._r64_ghost_steps_commit(maze_id, size, _gc, _delta)
+                            self._ghost_step_nonce[maze_id] = move_nonce
+                            if _path and _steps > 0:
+                                _adv = _path[:_steps]
+                                if (nx, ny, nz) in _adv:
+                                    restart_ev = await self._restart_position(dict(row), maze_id, miner_id, size)
+                                    if restart_ev:
+                                        updated.update(restart_ev)
+                                        state_info["caught"] = True
+                                        _r30_ghost_update = {
+                                            "maze_id": row.get("maze_id") or miner_id,
+                                            "miner_id": miner_id, "height": self.node.height,
+                                            "old_size": size, "new_size": restart_ev.get("size", size),
+                                            "old_density": int(row.get("walldensityppm", MIN_WALL_DENSITY_PPM)),
+                                            "new_density": restart_ev.get("walldensityppm", int(row.get("walldensityppm", MIN_WALL_DENSITY_PPM))),
+                                            "seed": restart_ev.get("seed", row["seed"]),
+                                            "mazeroot": restart_ev.get("mazeroot", row.get("mazeroot", "")),
+                                            "goal": [restart_ev.get("goalx", row["goalx"]), restart_ev.get("goaly", row["goaly"]), restart_ev.get("goalz", row["goalz"])],
+                                            "spawn": [restart_ev.get("posx", row["posx"]), restart_ev.get("posy", row["posy"]), restart_ev.get("posz", row["posz"])],
+                                            "turbulenceppm": restart_ev.get("turbulenceppm", 0),
+                                        }
+                                else:
+                                    self._set_ghost(updated, _adv[-1])
+                                    self._set_ghost(row, _adv[-1])
+                                    state_info["ghost"] = list(_adv[-1])
 
                 # never on the miner's position itself.
                 if size > 6:
@@ -12151,7 +12190,7 @@ class PoSWConsensus:
         if size <= MIN_MAZE_SIZE or delta_moves <= 0:
             return 0
         acc2 = self._r64_ghost_acc2.get(mid, 0) + _r64_ghost_avg_half_steps(size, growthcount) * int(delta_moves)
-        return min(acc2 // 2, 16)
+        return acc2 // 2  # GHOST-FIX: no 16 cap; tick coalesces many moves, cap made ghost ~10x too slow
 
     def _r64_ghost_steps_commit(self, mid, size, growthcount, delta_moves):
         if size <= MIN_MAZE_SIZE or delta_moves <= 0:
@@ -12781,6 +12820,13 @@ class PoSWConsensus:
                 self._r52_pool_wedged = False
                 self._pool_break_count = 0
                 return _cached
+        if size > 30:
+            # SEAL-STALL: size>30 in-process gen is GIL-bound minutes
+            # (live size60: 677-1752s) and chokes moves/seal. Pool-only
+            # for oversize; caller fails this round, ghost shrink and
+            # rank escalation recover. No size cap on mining itself.
+            logger.warning(f"[SEAL-STALL] refusing in-process maze generation size={size} seed={str(seed_hex)[:16]} (pool-only oversize)")
+            raise TimeoutError(f"SEAL-STALL: oversize maze size={size} pool-only, in-process generation refused")
         logger.warning(f"[R50-STAGE-TIME] last-resort in-process maze generation for size={size} seed={str(seed_hex)[:16]} (pool did not deliver; runs GIL-bound in the move executor)")
         _loop = asyncio.get_running_loop()
         _r50_lr0 = time.monotonic()
@@ -13446,7 +13492,7 @@ class PoSWConsensus:
         # run the same consensus verify followers use
         _r50_sv0 = time.monotonic()
         try:
-            if not await self.node.verify_block_proof(block):
+            if not await asyncio.wait_for(self.node.verify_block_proof(block), timeout=150):
                 logger.warning(
                     f"[SEAL-SELF-VERIFY-1] block {block_id} failed verify_block_proof — "
                     f"not sealing (followers would reject)"
@@ -13459,7 +13505,10 @@ class PoSWConsensus:
                 f"[SEAL-SELF-VERIFY-1] block {block_id} verify raised "
                 f"{type(_sv_e).__name__}: {_sv_e} — not sealing"
             )
-            self.node._next_block_time = time.time() + BLOCK_TIME
+            # SEAL-STALL: verify timeout (giant maze gen) retries in 5s;
+            # rank escalation then draws next candidate instead of
+            # parking production for a full block time / forever.
+            self.node._next_block_time = time.time() + (5.0 if isinstance(_sv_e, (asyncio.TimeoutError, TimeoutError)) else BLOCK_TIME)
             await _rollback_producer_credit()
             return False
 
