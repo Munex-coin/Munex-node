@@ -1285,8 +1285,16 @@ GC_DRAW_EPOCH_SEC = _gc_env_int("MUNEX_GC_DRAW_EPOCH_SEC", 300, 30, 86400)
 GC_DRAW_EXPIRY_SEC = _gc_env_int("MUNEX_GC_DRAW_EXPIRY_SEC", 120, 10, 3600)
 GC_MOVE_GLOBAL_PER_MIN = _gc_env_int("MUNEX_GC_MOVE_GLOBAL_PER_MIN", 6000, 60, 1000000)
 GC_MOVE_PER_IP_PER_MIN = _gc_env_int("MUNEX_GC_MOVE_PER_IP_PER_MIN", 2400, 60, 1000000)
-GC_REG_MAZE_CONCURRENCY = _gc_env_int("MUNEX_GC_REG_MAZE_CONCURRENCY", 4, 1, 64)
-GC_REG_MAZE_WAIT_SEC = _gc_env_int("MUNEX_GC_REG_MAZE_WAIT_SEC", 120, 1, 600)
+GC_REG_MAZE_CONCURRENCY = _gc_env_int("MUNEX_GC_REG_MAZE_CONCURRENCY", 12, 1, 64)
+# REG-BUSY-1: a queued registration is NOT shed at 120 s. The four
+# old slots were held through pool maze generation (90-300 s when
+# the pool is wedged), so normal reconnects queued, timed out, and
+# re-registered into the same queue forever. Queue waiters now get
+# periodic queued slow_down keepalives and a long wait budget;
+# shedding is only for a genuine flood past the waiting cap.
+GC_REG_MAZE_WAIT_SEC = _gc_env_int("MUNEX_GC_REG_MAZE_WAIT_SEC", 900, 1, 3600)
+GC_REG_MAX_WAITING = _gc_env_int("MUNEX_GC_REG_MAX_WAITING", 256, 1, 100000)
+GC_REG_KEEPALIVE_SEC = _gc_env_int("MUNEX_GC_REG_KEEPALIVE_SEC", 15, 1, 300)
 SNAPSHOT_INTERVAL = 10000
 # R20: snapshot sync — a fresh/far-behind node downloads the state
 # at a recent height plus the tip block instead of every block
@@ -29138,26 +29146,87 @@ class MicroCoreNode:
             self._gc_reg_sem = asyncio.Semaphore(GC_REG_MAZE_CONCURRENCY)
         _gc_sem = self._gc_reg_sem
         _gc_acquired = False
+        # REG-BUSY-1 fast path: a returning miner whose maze is
+        # already cached needs no generation slot at all -- queueing
+        # it behind cold generations was the normal-load failure.
+        _gc_cached_fast = False
+        try:
+            _owned = await self.consensus.maze_repo.get_by_miner_id(miner_id)
+            _row0 = _owned[0] if _owned else await self.consensus.maze_repo.get_by_maze_id(session.get("maze_id") or miner_id)
+            if _row0:
+                _key0 = (_row0["seed"], int(_row0["size"]),
+                         int(_row0["walldensityppm"]), int(_row0["turbulenceppm"]))
+                _gc_cached_fast = _key0 in getattr(self.consensus, "_maze_cache", {})
+        except Exception:
+            _gc_cached_fast = False
         self._gc_reg_waiting += 1
         self._gc_reg_max_waiting = max(self._gc_reg_max_waiting, self._gc_reg_waiting)
         try:
-            try:
-                await asyncio.wait_for(_gc_sem.acquire(), timeout=GC_REG_MAZE_WAIT_SEC)
-                _gc_acquired = True
-            except asyncio.TimeoutError:
+            if _gc_cached_fast:
+                pass
+            elif self._gc_reg_waiting > GC_REG_MAX_WAITING:
                 self._gc_stats["reg_shed"] += 1
-                logger.warning(f"[GIVE-CHECK] registration maze-gen shed miner={miner_id[:16]} "
-                               f"waiting={self._gc_reg_waiting} concurrency={GC_REG_MAZE_CONCURRENCY} "
+                logger.warning(f"[GIVE-CHECK] registration flood shed miner={miner_id[:16]} "
+                               f"waiting={self._gc_reg_waiting} cap={GC_REG_MAX_WAITING} "
                                f"shed_total={self._gc_stats['reg_shed']}")
                 try:
                     await ws.send_json({"type": "slow_down", "message": "Registration busy, retry shortly",
-                                        "retry_after_ms": 5000})
-                    await ws.send_json({"type": "error", "message": "Registration busy, retry shortly"})
+                                        "retry_after_ms": 30000})
+                    await ws.send_json({"type": "error", "message": "Registration busy, retry shortly",
+                                        "retry_after_ms": 30000})
                 except Exception:
                     pass
                 return
-            finally:
-                self._gc_reg_waiting -= 1
+            else:
+                # Queue with keepalives: the miner extends its
+                # maze_init deadline on each queued slow_down, so a
+                # slow-but-alive queue succeeds instead of shedding.
+                _acq = asyncio.ensure_future(_gc_sem.acquire())
+                _waited = 0.0
+                try:
+                    while True:
+                        try:
+                            await asyncio.wait_for(asyncio.shield(_acq), timeout=min(float(GC_REG_KEEPALIVE_SEC), max(0.05, GC_REG_MAZE_WAIT_SEC - _waited)))
+                            _gc_acquired = True
+                            break
+                        except asyncio.TimeoutError:
+                            _waited += min(float(GC_REG_KEEPALIVE_SEC), max(0.05, GC_REG_MAZE_WAIT_SEC - _waited))
+                            if getattr(ws, "closed", False):
+                                _acq.cancel()
+                                return
+                            if _waited >= GC_REG_MAZE_WAIT_SEC:
+                                _acq.cancel()
+                                self._gc_stats["reg_shed"] += 1
+                                logger.warning(f"[GIVE-CHECK] registration queue timeout miner={miner_id[:16]} "
+                                               f"waited={_waited:.0f}s waiting={self._gc_reg_waiting} "
+                                               f"shed_total={self._gc_stats['reg_shed']}")
+                                try:
+                                    await ws.send_json({"type": "slow_down", "message": "Registration busy, retry shortly",
+                                                        "retry_after_ms": 30000})
+                                    await ws.send_json({"type": "error", "message": "Registration busy, retry shortly",
+                                                        "retry_after_ms": 30000})
+                                except Exception:
+                                    pass
+                                return
+                            try:
+                                await ws.send_json({"type": "slow_down", "queued": True,
+                                                    "message": "Registration queued, maze generation busy",
+                                                    "retry_after_ms": 15000,
+                                                    "waiting": self._gc_reg_waiting})
+                            except Exception:
+                                _acq.cancel()
+                                return
+                except asyncio.CancelledError:
+                    _acq.cancel()
+                    raise
+        finally:
+            self._gc_reg_waiting -= 1
+            if not (_gc_acquired or _gc_cached_fast):
+                _m = self._registering_miners.get(miner_id)
+                if _m is not None and _m[1] is ws:
+                    self._registering_miners.pop(miner_id, None)
+                logger.info(f"[WS] MAZE_INIT done for {miner_id[:16]} in {time.monotonic() - _fr_t0:.1f}s sent={miner_id in self._miner_maze_sent}")
+        try:
             row = await self.consensus._load_or_create_maze(miner_id, session.get("maze_id"))
             if row is None:
                 await ws.send_json({"type": "error", "message": "Maze already in use by another miner"})
