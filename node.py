@@ -12992,7 +12992,18 @@ class PoSWConsensus:
                              and _inb(_gx) and _inb(_gy) and _inb(_gz))
                 if not _need and (_px, _py, _pz) == (_gx, _gy, _gz):
                     _need = True
-                if not _need:
+                if not _need and _sz >= 12 and (row["seed"], _sz, int(row["walldensityppm"]), int(row["turbulenceppm"])) not in self._maze_cache:
+                    # SEAL-STALL-2: self-heal generation is the choke:
+                    # every re-registration of a large maze generated
+                    # the full maze just to check pos/goal are open
+                    # (live size53: 77s before maze_init; heal itself
+                    # triggered 0 times in logs __7/__8/__9). Pos/goal
+                    # are maintained open by growth/shrink paths.
+                    # Defer: job delivery (seed-only/full) generates
+                    # the node copy in background/pool anyway, and
+                    # state-sync nearest-open repair still runs there.
+                    logger.info(f"[SEAL-STALL-2] self-heal gen deferred miner={miner_id[:16]} size={_sz} cold cache")
+                elif not _need:
                     # R44: pool-first via _ensure_maze_cached
                     # (same deterministic maze, bit-identical) -
                     # the self-heal check must not generate
@@ -13492,7 +13503,20 @@ class PoSWConsensus:
         # run the same consensus verify followers use
         _r50_sv0 = time.monotonic()
         try:
-            if not await asyncio.wait_for(self.node.verify_block_proof(block), timeout=150):
+            # SEAL-STALL-2: finish the parallel pre-warm first (bounded);
+            # verify then runs cache-hot instead of serial generation.
+            try:
+                _sv_keys2 = self._maze_keys_for_block(block)
+                _sv_cold2 = [k for k in _sv_keys2 if k not in self._maze_cache]
+                if _sv_cold2:
+                    logger.info(f"[SEAL-STALL-2] block {block_id}: awaiting pre-warm {len(_sv_cold2)} cold key(s) sizes={sorted(int(k[1]) for k in _sv_cold2)}")
+                    await self._prewarm_mazes(_sv_keys2, timeout=240)
+            except Exception as _sv_pw2_e:
+                logger.warning(f"[SEAL-STALL-2] pre-warm await failed block {block_id}: {_sv_pw2_e} - verifying anyway")
+            # Cap 600s (was unbounded originally; 150s aborted seals
+            # whose only fault was cold giant-maze generation, and the
+            # redraw retry re-paid it forever). Verify itself unchanged.
+            if not await asyncio.wait_for(self.node.verify_block_proof(block), timeout=600):
                 logger.warning(
                     f"[SEAL-SELF-VERIFY-1] block {block_id} failed verify_block_proof — "
                     f"not sealing (followers would reject)"
@@ -14182,11 +14206,15 @@ class PoSWConsensus:
             _seen = set()
             _r64_cutoff = max(0, block_id - ACTIVE_MINER_WINDOW_BLOCKS)
             _r64_online = set(self.node.miner_websockets.keys())
+            _r64_foreign = set()
             for _fmid in list(self.node._r50_foreign_miners):
                 if self.node._r50_foreign_host_peer(_fmid) is not None:
                     _r64_online.add(_fmid)
+                    _r64_foreign.add(_fmid)
             _r64_excl_offline = 0
             _r64_excl_idle = 0
+            _r64_excl_notready = 0
+            _r64_maze_sent = getattr(self.node, "_miner_maze_sent", None)
             for _row in (await self.maze_repo.get_all() or []):
                 _mid = str(_row.get("maze_id", "") or "")
                 if not _mid or _mid in _seen:
@@ -14197,6 +14225,18 @@ class PoSWConsensus:
                 if str(_row.get("minerid", "") or "") not in _r64_online:
                     _r64_excl_offline += 1
                     continue
+                # SEAL-STALL-2: a local miner still waiting for its
+                # maze_init job cannot sign produce_block (live
+                # 2026-12-21: winner size53 drawn at +6.5s, maze_init
+                # done +83s, signing timeout + slash). Only miners
+                # whose job was delivered are candidates. Foreign
+                # miners are ready on their host node. Producer
+                # policy only; verify eligibility unchanged.
+                _r64_mid = str(_row.get("minerid", "") or "")
+                if (_r64_maze_sent is not None and _r64_mid not in _r64_foreign
+                        and _r64_mid not in _r64_maze_sent):
+                    _r64_excl_notready += 1
+                    continue
                 _lah = _row.get("lastactiveheight")
                 _lah = -1000000 if _lah is None else int(_lah)
                 if _lah < _r64_cutoff:
@@ -14204,7 +14244,7 @@ class PoSWConsensus:
                     continue
                 candidate_rows.append(_row)
                 _seen.add(_mid)
-            logger.info(f"[R64-ELIG] block {block_id}: {len(candidate_rows)} online+active candidate(s), excluded offline={_r64_excl_offline} idle={_r64_excl_idle} (active cutoff height {_r64_cutoff})")
+            logger.info(f"[R64-ELIG] block {block_id}: {len(candidate_rows)} online+active candidate(s), excluded offline={_r64_excl_offline} idle={_r64_excl_idle} notready={_r64_excl_notready} (active cutoff height {_r64_cutoff})")
             if candidate_rows:
                 total_size = sum(int(r["size"]) for r in candidate_rows)
                 avg_size = total_size / len(candidate_rows)
@@ -14990,6 +15030,21 @@ class PoSWConsensus:
             # moves and state syncs are not blocked while the miner signs. On
             # failure there is nothing to roll back in the DB.
 
+            # SEAL-STALL-2: pre-warm every maze key self-verify will
+            # need, in parallel in the pool, during the 60s signing
+            # wait. Producer self-verify used to generate them
+            # serially after signing (import path already pre-warms;
+            # producer path did not), so a block carrying many
+            # size30-53 updates blew the verify cap and every retry
+            # re-paid the same serial generation -- never sealing.
+            try:
+                _sv_keys = self._maze_keys_for_block(unsigned_block)
+                _sv_cold = [k for k in _sv_keys if k not in self._maze_cache]
+                if _sv_cold:
+                    logger.info(f"[SEAL-STALL-2] block {block_id}: pre-warming {len(_sv_cold)}/{len(_sv_keys)} cold maze key(s) during signing wait sizes={sorted(int(k[1]) for k in _sv_cold)}")
+                    self._prewarm_background(_sv_keys)
+            except Exception as _sv_pw_e:
+                logger.warning(f"[SEAL-STALL-2] pre-warm start failed block {block_id}: {_sv_pw_e}")
             logger.info(f"[PoSW] Sending produce_block to winning miner {winner_miner_id[:16]}")
             try:
                 future = asyncio.get_event_loop().create_future()
@@ -29279,6 +29334,66 @@ class MicroCoreNode:
             row = await self.consensus._load_or_create_maze(miner_id, session.get("maze_id"))
             if row is None:
                 await ws.send_json({"type": "error", "message": "Maze already in use by another miner"})
+                return
+            # SEAL-STALL-2 give-and-check job delivery: a miner that
+            # passed the draw challenge proved it generates mazes
+            # locally bit-identical (root-checked vs sample). For a
+            # large maze, send the job at once (seed/size/root, empty
+            # open list) and let the miner draw it locally; the node
+            # generates its own copy in the background for move
+            # checks. Live 2026-12-21: returning size53 miner waited
+            # 77s for node generation before getting its job, while
+            # its draw PASS took 58ms. Miners that never answer the
+            # challenge (old/ESP) keep the full node-sent maze after
+            # a short draw wait. No check weakened: moves are still
+            # validated against the node-generated maze + root.
+            _seed_only = False
+            if int(row["size"]) >= 12:
+                _key_init = (row["seed"], int(row["size"]), int(row["walldensityppm"]), int(row["turbulenceppm"]))
+                if _key_init not in getattr(self.consensus, "_maze_cache", {}):
+                    _dw_t0 = time.monotonic()
+                    while time.monotonic() - _dw_t0 < 4.0:
+                        if session.get("draw_passed"):
+                            _seed_only = True
+                            break
+                        if getattr(ws, "closed", False):
+                            break
+                        await asyncio.sleep(0.1)
+            if _seed_only:
+                maze_id = row.get("maze_id") or miner_id
+                ghost = self.consensus._ghost_tuple(row)
+                sealed = self.consensus._sealed_walls.get(maze_id)
+                await ws.send_json({
+                    "type": "maze_init",
+                    "maze": {"open": [], "size": row["size"]},
+                    "seed_only": True,
+                    "size": row["size"],
+                    "start": [row["posx"], row["posy"], row["posz"]],
+                    "goal": [row["goalx"], row["goaly"], row["goalz"]],
+                    "maze_root": row["mazeroot"],
+                    "seed_hex": row["seed"],
+                    "density_ppm": int(row["walldensityppm"]),
+                    "turb_ppm": int(row["turbulenceppm"]),
+                    "block_id": self.height,
+                    "difficulty": 1.0,
+                    "max_path_length": 10**9,
+                    "step_interval": 0.0,
+                    "required_knowledge": 10,
+                    "ghost": list(ghost) if ghost else None,
+                    "sealed_walls": [list(w) for w in sealed] if sealed else [],
+                    "growthcount": int(row["growthcount"]),
+                    "movenonce": int(row["movenonce"]),
+                })
+                self._miner_maze_sent.add(miner_id)
+                logger.info(f"[SEAL-STALL-2] seed-only maze_init miner={miner_id[:16]} size={row['size']} draw-proven, miner draws locally; node copy pre-warming")
+                try:
+                    self.consensus._prewarm_background([_key_init])
+                except Exception:
+                    pass
+                try:
+                    await self._r50_send_reg(miner_id)
+                except Exception:
+                    pass
                 return
             loop = asyncio.get_event_loop()
             # R43: pool-first via _ensure_maze_cached (cache
