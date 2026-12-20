@@ -11297,6 +11297,15 @@ class PoSWConsensus:
         self._prewarm_inflight: Dict[tuple, asyncio.Future] = {}
         # R37 (F1): background pre-warm tasks, kept alive until done.
         self._prewarm_tasks: set = set()
+        # AUTO-HEAL (log __12, height 2371): seal watchdog state.
+        # Producer policy only; verify/consensus unchanged.
+        self._prewarm_pool_futs: Dict[tuple, object] = {}
+        self._heal_height = None
+        self._heal_since = 0.0
+        self._heal_failures = 0
+        self._heal_attempts = 0
+        self._heal_cooldown: Dict[str, float] = {}
+        self._heal_announced = False
 
         self._global_avg_size: float = 5.0
 
@@ -12301,6 +12310,140 @@ class PoSWConsensus:
             if self._restart_tasks.get(mid) is asyncio.current_task():
                 self._restart_tasks.pop(mid, None)
 
+    # AUTO-HEAL seal watchdog (log 2026-12-21 __12): chain sealed
+    # 2369+2370 then stuck at 2371. Online giant candidates (size53)
+    # forced verify to regenerate size52/53 proofs; pool saturated
+    # by giant + duplicate pre-warm batches (108 starts), 733
+    # last-resort in-process generations choked move replies,
+    # winners disconnected (1006) and were redrawn repeatedly,
+    # each attempt burning 60s signing + 50s redraw delay.
+    # Heal = producer policy only, bounded, resets on seal:
+    # exclude size>30 candidates + failed-winner cooldown, defer
+    # their pending, prune superseded pending steps, cancel
+    # obsolete queued generation, redraw in 5s, 30s signing wait.
+    # Verify rules, lottery weights for included candidates,
+    # VERSION and genesis are unchanged. Giant mazes are not
+    # capped: they rejoin the draw once the height seals (heal
+    # resets) or shrink to <=30 via ghost.
+    def _heal_reset_if_moved(self, block_id):
+        if self._heal_height != block_id:
+            self._heal_height = block_id
+            self._heal_since = time.monotonic()
+            self._heal_failures = 0
+            self._heal_attempts = 0
+            self._heal_cooldown = {}
+            self._heal_announced = False
+
+    def _heal_active(self, block_id, elapsed=None):
+        self._heal_reset_if_moved(block_id)
+        stuck_s = time.monotonic() - self._heal_since if self._heal_since else 0.0
+        active = (self._heal_failures >= 1
+                  or stuck_s > BLOCK_TIME + 2 * SLOT_TIMEOUT
+                  or (elapsed is not None and elapsed > BLOCK_TIME + 2 * SLOT_TIMEOUT))
+        if active and not self._heal_announced:
+            self._heal_announced = True
+            logger.warning(
+                f"[AUTO-HEAL] block {block_id} stuck "
+                f"(failures={self._heal_failures} stuck={stuck_s:.0f}s) - "
+                f"excluding giant>30 candidates + failed winners, "
+                f"cancelling obsolete generation, fast redraw")
+            self._cancel_obsolete_prewarm()
+        return active
+
+    def _heal_note_failure(self, block_id, miner_id=None, reason=""):
+        self._heal_reset_if_moved(block_id)
+        self._heal_failures += 1
+        if miner_id:
+            self._heal_cooldown[str(miner_id)] = time.monotonic() + 180.0
+        logger.warning(
+            f"[AUTO-HEAL] block {block_id} failure "
+            f"#{self._heal_failures} ({reason})"
+            + (f" winner {str(miner_id)[:16]} cooldown 180s" if miner_id else ""))
+
+    def _heal_filter_candidates(self, block_id, rows):
+        now = time.monotonic()
+        self._heal_cooldown = {k: v for k, v in self._heal_cooldown.items() if v > now}
+        small = [r for r in rows if int(r.get("size", 0) or 0) <= 30]
+        ok = [r for r in small if str(r.get("minerid", "") or "") not in self._heal_cooldown]
+        chosen = ok or small or rows
+        if len(chosen) != len(rows):
+            logger.warning(
+                f"[AUTO-HEAL] block {block_id}: candidates "
+                f"{len(rows)}->{len(chosen)} "
+                f"(giant>30 excluded={len(rows) - len(small)}, "
+                f"cooldown excluded={len(small) - len(ok)})")
+        return chosen
+
+    def _heal_prune_pending(self, keep_ids=()):
+        """Drop superseded pending steps (keep last per miner+maze,
+        keep every step for keep_ids candidates/winner). Verify
+        regenerates only the last update per miner; intermediates
+        for non-candidates are obsolete weight that flooded
+        pre-warm. Global pending is pruned so the next height
+        does not re-pay it; catch records stay in maze_proofs."""
+        pend = list(self._pending_maze_updates or [])
+        if len(pend) < 2:
+            return 0
+        keep = {str(k) for k in (keep_ids or ()) if k}
+        last_idx = {}
+        for i, u in enumerate(pend):
+            if isinstance(u, dict):
+                last_idx[(str(u.get("miner_id") or ""), str(u.get("maze_id") or ""))] = i
+        kept = []
+        for i, u in enumerate(pend):
+            if not isinstance(u, dict):
+                kept.append(u); continue
+            ids = {str(u.get("miner_id") or ""), str(u.get("maze_id") or "")}
+            if ids & keep or last_idx.get((str(u.get("miner_id") or ""), str(u.get("maze_id") or ""))) == i:
+                kept.append(u)
+        dropped = len(pend) - len(kept)
+        if dropped:
+            self._pending_maze_updates[:] = kept
+            logger.warning(f"[AUTO-HEAL] pruned {dropped} superseded pending maze update(s), {len(kept)} remain")
+        return dropped
+
+    def _cancel_obsolete_prewarm(self, keep_keys=None, max_size=30):
+        """Cancel queued (not running) pool generation for giant /
+        non-keep keys and resolve their single-flight claims so a
+        later caller can re-submit. Running workers cannot be
+        killed safely; their result still lands in cache via the
+        store callback. Bounded: only queued futures cancel."""
+        keep = set(keep_keys or ())
+        cancelled = 0
+        for _k, _pf in list(getattr(self, "_prewarm_pool_futs", {}).items()):
+            if _k in keep or int(_k[1]) <= max_size:
+                continue
+            try:
+                if _pf.cancel():
+                    cancelled += 1
+                    self._prewarm_pool_futs.pop(_k, None)
+                    _f = self._prewarm_inflight.pop(_k, None)
+                    if _f is not None and not _f.done():
+                        _f.set_result(None)
+            except Exception:
+                pass
+        if cancelled:
+            logger.warning(f"[AUTO-HEAL] cancelled {cancelled} obsolete queued giant maze generation(s)")
+        return cancelled
+
+    async def _seal_watchdog(self):
+        """Detect a stuck height even when produce_block is in a
+        grace/defer loop with no recorded failure: after
+        BLOCK_TIME+2*SLOT with no seal, arm heal (cancel obsolete
+        generation + prune superseded pending). Never seals,
+        never cancels produce_block (double-seal / credit leak)."""
+        while not self.node._shutdown_flag:
+            await asyncio.sleep(10)
+            try:
+                if not self.node._producing_enabled:
+                    continue
+                block_id = int(self.node.height)
+                self._heal_reset_if_moved(block_id)
+                if self._heal_active(block_id):
+                    self._heal_prune_pending()
+            except Exception as _hw_e:
+                logger.warning(f"[AUTO-HEAL] watchdog error ({_hw_e})")
+
     def _maze_keys_for_block(self, block: dict) -> set:
         """R31 (F11): the (seed, size, density, turb) keys that
         verify_block_proof will need for this block, read from the
@@ -12521,12 +12664,23 @@ class PoSWConsensus:
         _r37_loop = asyncio.get_running_loop()
         _mine = []
         _futures = []
+        # AUTO-HEAL: at most ONE giant (>30) generation claimed at
+        # a time. Log __12: size52/53 jobs occupied all pool
+        # workers for minutes, small keys queued behind them,
+        # 733 in-process fallbacks choked miners. Extra giants
+        # are skipped here (not waited on); verify's wait_pool
+        # path generates a needed giant directly, one at a time.
+        _giant_inflight = sum(1 for _gk in self._prewarm_inflight if int(_gk[1]) > 30)
         for _k in _keys:
             _f = self._prewarm_inflight.get(_k)
             if _f is None:
+                if int(_k[1]) > 30 and _giant_inflight >= 1:
+                    continue
                 _f = _r37_loop.create_future()
                 self._prewarm_inflight[_k] = _f
                 _mine.append(_k)
+                if int(_k[1]) > 30:
+                    _giant_inflight += 1
             _futures.append(_f)
 
         # SEAL-STALL-4: pool futures submitted by this call. A
@@ -12548,9 +12702,12 @@ class PoSWConsensus:
                 _f = self._prewarm_inflight.pop(_k, None)
                 if _f is not None and not _f.done():
                     _f.set_result(None)
-        # WINLAG-4: largest mazes first (LPT) so parallel workers do
-        # not leave one big maze as the tail while others idle.
-        _mine.sort(key=lambda k: -int(k[1]))
+        # AUTO-HEAL: smallest first. Largest-first (LPT) put
+        # size52/53 at the head of the FIFO pool queue and every
+        # small key verify/moves needed waited minutes behind
+        # them (log __12). Small keys land first; the single
+        # allowed giant runs last / in parallel tail.
+        _mine.sort(key=lambda k: int(k[1]))
         try:
             _pool = self._get_maze_pool()
             if _pool is None:
@@ -12559,6 +12716,7 @@ class PoSWConsensus:
             _loop = asyncio.get_running_loop()
             def _ss4_store(_k, _pf):
                 _ss4_pool_futs.pop(_k, None)
+                self._prewarm_pool_futs.pop(_k, None)
                 try:
                     if not _pf.cancelled() and _pf.exception() is None:
                         _key2, _sparse = _pf.result()
@@ -12574,6 +12732,7 @@ class PoSWConsensus:
                 for _k in _mine:
                     _pf = _loop.run_in_executor(_pool, _maze_gen_worker, _k)
                     _ss4_pool_futs[_k] = _pf
+                    self._prewarm_pool_futs[_k] = _pf
                     _pf.add_done_callback(lambda _pf2, _k2=_k: _ss4_store(_k2, _pf2))
                 _results = await asyncio.wait_for(asyncio.gather(
                     *[_ss4_pool_futs[_k] for _k in _mine],
@@ -12741,7 +12900,30 @@ class PoSWConsensus:
                 if _d.get(_k) is _t:
                     _d.pop(_k, None)
             _task.add_done_callback(_clear)
-        return await asyncio.shield(_task)
+        try:
+            return await asyncio.shield(_task)
+        except TimeoutError:
+            # AUTO-HEAL: a non-verify caller (move/tick) may have
+            # created this single-flight task with wait_pool=False;
+            # verify joining it inherited the oversize refusal and
+            # rejected a valid block (log __12 attestation parent
+            # size52). Verify retries once with its own wait_pool
+            # task, which generates in the pool instead of refusing.
+            if wait_pool and int(size) > 30:
+                _cached2 = self._maze_cache.get(_key)
+                if _cached2 is not None:
+                    return _cached2
+                if _inflight.get(_key) is _task:
+                    _inflight.pop(_key, None)
+                _task2 = asyncio.create_task(
+                    self._ensure_maze_cached_inner(seed_hex, size, density_ppm, turb_ppm, urgent=urgent, wait_pool=True))
+                _inflight[_key] = _task2
+                def _clear2(_t, _k=_key, _d=_inflight):
+                    if _d.get(_k) is _t:
+                        _d.pop(_k, None)
+                _task2.add_done_callback(_clear2)
+                return await asyncio.shield(_task2)
+            raise
 
     async def _ensure_maze_cached_inner(self, seed_hex, size, density_ppm, turb_ppm, urgent=False, wait_pool=False):
         """R37 (F3): return the maze for a (seed, size, density, turb)
@@ -12878,16 +13060,44 @@ class PoSWConsensus:
             # reject the same block on import. Verify waits on the
             # shielded pool generation instead (bounded 1800s; the
             # pool task keeps running and fills the cache either way).
-            if wait_pool and not _r60_skip_pool:
-                try:
-                    await asyncio.wait_for(asyncio.shield(_r37_task), timeout=1800)
-                except Exception:
-                    pass
-                _cached = self._maze_cache.get(_key)
-                if _cached is not None:
+            if wait_pool:
+                # AUTO-HEAL: do not just wait on the pre-warm task
+                # (it can finish via gather-timeout / shared-claim
+                # resolution without caching, or never start when
+                # the pool was marked wedged -- then refusal
+                # rejected a valid block, log __12). Generate
+                # directly in the pool, bounded retries; a wedged
+                # pool is rebuilt by _get_maze_pool. One giant at
+                # a time via the ensure single-flight above.
+                _ah_deadline = time.monotonic() + 1800
+                while time.monotonic() < _ah_deadline:
+                    _cached = self._maze_cache.get(_key)
+                    if _cached is not None:
+                        self._r52_pool_wedged = False
+                        self._pool_break_count = 0
+                        return _cached
+                    _ah_pool = None if self._pool_is_disabled() else self._get_maze_pool()
+                    if _ah_pool is None:
+                        await asyncio.sleep(5)
+                        continue
+                    try:
+                        _ah_key, _ah_sparse = await asyncio.wait_for(
+                            asyncio.get_running_loop().run_in_executor(
+                                _ah_pool, _maze_gen_worker, _key),
+                            timeout=max(30.0, _ah_deadline - time.monotonic()))
+                    except Exception as _ah_e:
+                        if self._pool_is_broken_error(_ah_e):
+                            self._disable_maze_pool(_ah_e)
+                            continue
+                        logger.warning(f"[AUTO-HEAL] verify giant generation size={size} failed ({_ah_e}) - retrying in pool")
+                        await asyncio.sleep(2)
+                        continue
+                    if len(self._maze_cache) >= self._maze_cache_max:
+                        self._maze_cache.popitem(last=False)
+                    self._maze_cache[_ah_key] = _ah_sparse
                     self._r52_pool_wedged = False
                     self._pool_break_count = 0
-                    return _cached
+                    return _ah_sparse
             logger.warning(f"[SEAL-STALL] refusing in-process maze generation size={size} seed={str(seed_hex)[:16]} (pool-only oversize)")
             raise TimeoutError(f"SEAL-STALL: oversize maze size={size} pool-only, in-process generation refused")
         logger.warning(f"[R50-STAGE-TIME] last-resort in-process maze generation for size={size} seed={str(seed_hex)[:16]} (pool did not deliver; runs GIL-bound in the move executor)")
@@ -13584,7 +13794,9 @@ class PoSWConsensus:
                     f"[SEAL-SELF-VERIFY-1] block {block_id} failed verify_block_proof — "
                     f"not sealing (followers would reject)"
                 )
-                self.node._next_block_time = time.time() + BLOCK_TIME
+                self._heal_note_failure(block_id, None, "self-verify failed")
+                self._cancel_obsolete_prewarm()
+                self.node._next_block_time = time.time() + 5.0
                 await _rollback_producer_credit()
                 return False
         except Exception as _sv_e:
@@ -13595,7 +13807,9 @@ class PoSWConsensus:
             # SEAL-STALL: verify timeout (giant maze gen) retries in 5s;
             # rank escalation then draws next candidate instead of
             # parking production for a full block time / forever.
-            self.node._next_block_time = time.time() + (5.0 if isinstance(_sv_e, (asyncio.TimeoutError, TimeoutError)) else BLOCK_TIME)
+            self._heal_note_failure(block_id, None, "self-verify raised")
+            self._cancel_obsolete_prewarm()
+            self.node._next_block_time = time.time() + 5.0
             await _rollback_producer_credit()
             return False
 
@@ -14308,6 +14522,20 @@ class PoSWConsensus:
                 candidate_rows.append(_row)
                 _seen.add(_mid)
             logger.info(f"[R64-ELIG] block {block_id}: {len(candidate_rows)} online+active candidate(s), excluded offline={_r64_excl_offline} idle={_r64_excl_idle} notready={_r64_excl_notready} (active cutoff height {_r64_cutoff})")
+            # AUTO-HEAL: stuck height -> draw only from small,
+            # non-failed candidates (see _heal_filter_candidates).
+            _heal_on = self._heal_active(block_id)
+            if _heal_on and candidate_rows:
+                self._heal_attempts += 1
+                candidate_rows = self._heal_filter_candidates(block_id, candidate_rows)
+                if self._heal_attempts > 12:
+                    # Bounded recovery: brief backoff, cooldowns
+                    # expire on their own, giant exclusion stays
+                    # while this height is stuck.
+                    logger.warning(f"[AUTO-HEAL] block {block_id}: {self._heal_attempts} heal attempts, backing off 30s")
+                    self._heal_attempts = 0
+                    self.node._next_block_time = time.time() + 30.0
+                    return False
             if candidate_rows:
                 total_size = sum(int(r["size"]) for r in candidate_rows)
                 avg_size = total_size / len(candidate_rows)
@@ -14527,6 +14755,14 @@ class PoSWConsensus:
             # (seed block 8: candidate 14, actual 15, R28 reject after
             # the winner signed). Late updates stay pending for the
             # next block; mining/growth rules unchanged.
+            if getattr(self, "_heal_announced", False) and self._heal_height == block_id:
+                _heal_keep = set()
+                for _hk_r in (candidate_rows or []):
+                    _heal_keep.add(str(_hk_r.get("maze_id", "") or ""))
+                    _heal_keep.add(str(_hk_r.get("minerid", "") or ""))
+                _heal_keep.add(str(winner or "")); _heal_keep.add(str(winner_miner_id or ""))
+                self._heal_prune_pending(_heal_keep)
+                self._cancel_obsolete_prewarm()
             _r70_pend_snap = list(self._pending_maze_updates or [])
             # SEAL-STALL-4 (log 2026-12-21 __11, seed stuck 2369 on
             # 2df08fe5): pending also carries updates for ~63 OFFLINE
@@ -14681,6 +14917,7 @@ class PoSWConsensus:
             _r29_winner_in = any(str(_rr[1].get("maze_id", "")) == str(winner) for _rr in _r29_passing)
             if not _r29_passing or not _r29_winner_in or (_r29_rank_winner != str(winner) and not _r29_takeover):
                 logger.warning(f"[SEAL-STALE-ELECT-1] block {block_id}: re-resolved sizes change the draw (winner {str(winner)[:16]} rank-winner {_r29_rank_winner}) — stale election, skipping round")
+                self._heal_note_failure(block_id, None, "stale election")
                 self.node._next_block_time = time.time() + BLOCK_TIME
                 return False
             _pos = _r29_pos
@@ -15151,6 +15388,7 @@ class PoSWConsensus:
             # re-paid the same serial generation -- never sealing.
             try:
                 _sv_keys = self._maze_keys_for_block(unsigned_block)
+                self._cancel_obsolete_prewarm(keep_keys=_sv_keys)
                 _sv_cold = [k for k in _sv_keys if k not in self._maze_cache]
                 if _sv_cold:
                     logger.info(f"[SEAL-STALL-2] block {block_id}: pre-warming {len(_sv_cold)}/{len(_sv_keys)} cold maze key(s) during signing wait sizes={sorted(int(k[1]) for k in _sv_cold)}")
@@ -15202,8 +15440,9 @@ class PoSWConsensus:
                     self.node._block_sign_futures.pop(winner_miner_id, None)
                     self.node._late_sign_hold.pop(block_id, None)
                     logger.warning(f"[R48-FIX4-DELIVERY] produce_block to {winner_miner_id[:16]} was not delivered for block {block_id} — skipping block, no slash")
+                    self._heal_note_failure(block_id, winner_miner_id, "delivery failure")
                     await _rollback_producer_credit()
-                    self.node._next_block_time = time.time() + BLOCK_TIME
+                    self.node._next_block_time = time.time() + 5.0
                     return False
                 # R48-FIX4-LATE-1: retain the staged block so a
                 # signature arriving after the 60 s wait can still be
@@ -15227,7 +15466,7 @@ class PoSWConsensus:
                 # on the new socket instead of timing out on a dead
                 # channel (log 2026-12-21: 2 of 3 winners lost this
                 # way). Same 60s total deadline, same future.
-                _ss3_deadline = time.monotonic() + 60
+                _ss3_deadline = time.monotonic() + (30 if (getattr(self, "_heal_announced", False) and self._heal_height == block_id) else 60)
                 _ss4_winner_reconnected = False
                 while True:
                     _ss3_left = _ss3_deadline - time.monotonic()
@@ -15317,8 +15556,11 @@ class PoSWConsensus:
                     logger.warning(f"[R49-FIX4B] Miner {winner_miner_id[:16]} timed out producing block {block_id} -- delivery channel died during the wait ({_r49_dead_reason}); holding for a late signature, no refusal slash at redraw")
                 else:
                     logger.warning(f"[PoSW] Miner {winner_miner_id[:16]} timed out producing block — skipping block {block_id} (no slash yet; holding for a late signature)")
+                self._heal_note_failure(block_id, winner_miner_id, "signing timeout")
                 await _rollback_producer_credit()
-                self.node._next_block_time = time.time() + BLOCK_TIME
+                # AUTO-HEAL: redraw in 5s, not BLOCK_TIME; late
+                # signature is still checked at produce_block top.
+                self.node._next_block_time = time.time() + 5.0
                 return False
             except Exception as e:
                 self.node._block_sign_futures.pop(winner_miner_id, None)
@@ -15327,8 +15569,9 @@ class PoSWConsensus:
                 # MINER-MEDIUM-3: a transport/transient error is not a
                 # refusal - no slash. A delivered timeout is slashed
                 # at redraw (R48-FIX4-TIMEOUT-1), not here either.
+                self._heal_note_failure(block_id, winner_miner_id, "signing error")
                 await _rollback_producer_credit()
-                self.node._next_block_time = time.time() + BLOCK_TIME
+                self.node._next_block_time = time.time() + 5.0
                 return False
 
 
@@ -15810,6 +16053,7 @@ class PoSWConsensus:
         # cancels/restarts the loop - see _r59_loop_progress_watchdog).
         self._r59_last_loop_progress = time.monotonic()
         asyncio.create_task(self._r59_loop_progress_watchdog())
+        asyncio.create_task(self._seal_watchdog())
         while not self.node._shutdown_flag:
             self._r59_last_loop_progress = time.monotonic()
             try:
