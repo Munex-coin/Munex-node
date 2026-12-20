@@ -410,7 +410,7 @@ RESET, GREEN, CYAN, YELLOW, RED, BOLD = "\033[0m","\033[92m","\033[96m","\033[93
 
 CONFIG_PATH = os.environ.get('MCX_CONFIG', 'config.yaml')
 DEFAULT_CONFIG = {
-    'node': {'ws_port': 8080, 'ws_bind_ip': '0.0.0.0', 'api_port': 8085, 'p2p_port': 8081, 'public_url': None, 'external_ip': '', 'external_port': 8081, 'bind_ip': '0.0.0.0', 'rpc_bind_ip': '0.0.0.0', 'rpc_token': '', 'rpc_trust_loopback': False, 'mainnet': True},
+    'node': {'ws_port': 8080, 'ws_bind_ip': '0.0.0.0', 'api_port': 8085, 'p2p_port': 8081, 'public_url': None, 'external_ip': '', 'public_ip': '', 'external_port': 8081, 'bind_ip': '0.0.0.0', 'rpc_bind_ip': '0.0.0.0', 'rpc_token': '', 'rpc_trust_loopback': False, 'mainnet': True},
     'database': {'url': None, 'require_postgres': False},
     'consensus': {
         'block_time': 50,
@@ -435,7 +435,7 @@ DEFAULT_CONFIG = {
     # (no protocol min fee; token creation is a flat hardcoded SVF
     # fee). max_fee / fee_per_byte were already dead keys.
     'fees': {'max_fee': 100000, 'fee_per_byte': 10, 'rbf_increment': 1.1, 'cpfp_min_fee': 100},
-    'p2p': {'genesis_node': '62.83.173.198', 'dns_seeds': ['62.83.173.198'], 'bootstrap_nodes': ['62.83.173.198:8081'], 'dht_bootstrap_nodes': ['62.83.173.198:8083'], 'fallback_nodes': [], 'max_peers': 50, 'ban_threshold': 5, 'ban_duration': 3600, 'dht_enabled': True, 'discovery_interval': 300, 'discovery_timeout': 60, 'allow_private_peers': False, 'tunnel_host': ''},
+    'p2p': {'genesis_node': '62.83.173.198', 'dns_seeds': ['62.83.173.198'], 'bootstrap_nodes': ['62.83.173.198:8081'], 'dht_bootstrap_nodes': ['62.83.173.198:8083'], 'fallback_nodes': [], 'max_peers': 50, 'ban_threshold': 5, 'ban_duration': 3600, 'dht_enabled': True, 'discovery_interval': 300, 'discovery_timeout': 60, 'allow_private_peers': False, 'tunnel_host': '', 'public_ip': '', 'registry_enabled': True, 'registry_url': 'https://munex-registry.munex.workers.dev/register'},
     # GAS-USED-1 / v9.3: gas_price / gas_limit_default / max_block_gas
     # / max_block_txs / max_bytecode are HARDCODED protocol constants
     # now (see the GAS-USED-1 block); a config.yaml that sets them
@@ -642,6 +642,13 @@ RPC_PATH = "/rpc"
 SYMBOL = "MCX"
 NAME = "MicroCore"
 VERSION = "64.3-PoSW"
+REGISTRY_DEFAULT_URL = "https://munex-registry.munex.workers.dev/register"
+REGISTRY_INTERVAL_SEC = 300
+REGISTRY_FIRST_DELAY_SEC = 5
+REGISTRY_SYNC_WAIT_SEC = 90
+REGISTRY_HTTP_TIMEOUT_SEC = 10
+REGISTRY_MAX_DIALS = 10
+REGISTRY_DIAL_PEER_CAP = 10
 SUBS = 1_000_000
 SCHEMA_VERSION = 1
 
@@ -16420,6 +16427,96 @@ def resolve_seed_lists(p2p_cfg) -> tuple:
     return genesis_node, dns_seeds, bootstrap_nodes, dht
 
 
+def _registry_clean_host(value) -> str:
+    """Normalize an operator/registry host value to a bare hostname or IP.
+
+    Accepts a bare host, host:port, [ipv6]:port, or an http(s)/ws(s) URL.
+    Returns "" for anything that is not a plausible public hostname/IP.
+    Localhost and private/loopback IPs are rejected: the registry is a
+    public listing and must never publish a LAN address.
+    """
+    try:
+        v = str(value or "").strip().lower()
+        if not v or any(ch.isspace() for ch in v):
+            return ""
+        if "://" in v:
+            v = urlparse(v).hostname or ""
+        else:
+            v = v.split("/")[0]
+            if v.startswith("["):
+                end = v.find("]")
+                v = v[1:end] if end != -1 else ""
+            elif v.count(":") == 1:
+                v = v.rsplit(":", 1)[0]
+        v = v.strip().strip(".")
+        if not v or v == "localhost" or v.endswith(".localhost"):
+            return ""
+        try:
+            ip = ipaddress.ip_address(v)
+            return v if ip.is_global else ""
+        except ValueError:
+            pass
+        if len(v) > 253 or "." not in v:
+            return ""
+        for label in v.split("."):
+            if not label or len(label) > 63:
+                return ""
+            if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?", label):
+                return ""
+        return v
+    except Exception:
+        return ""
+
+
+def _registry_clean_public_ip(value, allow_non_global=False) -> str:
+    """Return value if it is an IP literal suitable to announce, else "".
+
+    Auto-detected addresses must be globally routable. An explicit
+    operator override (MCX_PUBLIC_IP / config) is respected even when
+    Python classifies it non-global (documentation ranges in tests,
+    CGNAT edge cases), but loopback/unspecified/multicast never are.
+    """
+    try:
+        v = str(value or "").strip().strip("[]")
+        ip = ipaddress.ip_address(v)
+        if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
+            return ""
+        if not allow_non_global and not ip.is_global:
+            return ""
+        return str(ip)
+    except Exception:
+        return ""
+
+
+def _registry_url_ok(url) -> bool:
+    """Registry URL gate: HTTPS anywhere, HTTP only to loopback (mock /
+    local worker). Prevents a stray config value from POSTing node
+    metadata to a plaintext or non-HTTP endpoint."""
+    try:
+        u = urlparse(str(url or "").strip())
+        if u.scheme == "https" and u.hostname:
+            return True
+        if u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost", "::1"):
+            return True
+        return False
+    except Exception:
+        return False
+
+
+def _registry_nodes_url(register_url) -> str:
+    """Derive the /nodes URL from the /register URL (same origin)."""
+    try:
+        u = urlparse(str(register_url or "").strip())
+        path = u.path or ""
+        if path.rstrip("/").endswith("/register"):
+            path = path.rstrip("/")[: -len("/register")] + "/nodes"
+        else:
+            path = path.rstrip("/") + "/nodes"
+        return u._replace(path=path, query="", fragment="").geturl()
+    except Exception:
+        return ""
+
+
 class P2PNode:
     """Encrypted P2P networking with DNS seeding and DHT."""
     def __init__(self, node, db):
@@ -16587,17 +16684,22 @@ class P2PNode:
         # config, MCX_TUNNEL_HOST env, the tunnel helper's
         # tunnel_state.json state file (hosts["8080"] /
         # hostnames["8080"]; munex_tunnel.json is a fallback for
-        # existing setups). There is no central listing any more:
-        # the operator shares the tunnel link manually and users
-        # connect to it manually. The host is re-resolved from the
+        # existing setups). The registry announce loop publishes
+        # this host (with the public IP when known) every 5 minutes.
+        # The host is re-resolved from the
         # state file in _refresh_tunnel_host, because a quick tunnel
         # gets a NEW random hostname on every restart and
         # tunnel-watch rewrites the file when it remakes a dead link.
         self._tunnel_host = self._resolve_tunnel_host(p2p_cfg)
         self._tunnel_p2p_cfg = p2p_cfg
         if self._tunnel_host:
-            logger.info(f"[TUNNEL] tunnel host {self._tunnel_host} - share this link manually; "
-                        f"miners connect to wss://{self._tunnel_host}/ws manually")
+            logger.info(f"[TUNNEL] tunnel host {self._tunnel_host} - registry announce will "
+                        f"publish wss://{self._tunnel_host}/ws")
+        self._registry_public_ip_cache = ""
+        self._registry_explicit_host = ""
+        self._registry_first_delay = REGISTRY_FIRST_DELAY_SEC
+        self._registry_interval = REGISTRY_INTERVAL_SEC
+        self._registry_sync_wait = REGISTRY_SYNC_WAIT_SEC
         self.fallback_nodes = list(p2p_cfg.get('fallback_nodes', []))
         self.dht_port = int(p2p_cfg.get('dht_port', DHT_PORT))
         self.allow_private_peers = _strict_bool(
@@ -16654,6 +16756,7 @@ class P2PNode:
             asyncio.create_task(self._cache_loop()),
             asyncio.create_task(self._score_decay_loop()),
             asyncio.create_task(self._peer_rotation_loop()),
+            asyncio.create_task(self._registry_loop()),
         ]
         await self.start_pruning()
 
@@ -18337,7 +18440,9 @@ class P2PNode:
                          (getattr(self.node, 'config', {}) or {}).get('node', {}).get('tunnel_host', ''),
                          os.environ.get('MCX_TUNNEL_HOST', '')):
                 if _src and str(_src).strip():
-                    return str(_src).strip().lower()
+                    _clean = _registry_clean_host(_src)
+                    if _clean:
+                        return _clean
         except Exception:
             pass
         # R41: the tunnel helper writes tunnel_state.json (tunnel
@@ -18353,7 +18458,9 @@ class P2PNode:
                     for _key in ("hosts", "hostnames"):
                         _m = _st.get(_key)
                         if isinstance(_m, dict) and str(_m.get("8080") or "").strip():
-                            return str(_m.get("8080")).strip().lower()
+                            _clean = _registry_clean_host(_m.get("8080"))
+                            if _clean:
+                                return _clean
             except Exception:
                 pass
         return ""
@@ -18580,8 +18687,8 @@ class P2PNode:
         tunnel_state.json (same sources as startup), because a
         remade quick tunnel has a new hostname and tunnel-watch
         rewrites the file; a file created after startup is picked
-        up too. When the host appears or changes, log plainly that
-        the link must be shared manually — users connect manually.
+        up too. The registry announce loop re-reads it before every
+        heartbeat, so a remade tunnel is republished within 5 min.
         A node with no tunnel host stays silent.
         """
         try:
@@ -18591,7 +18698,425 @@ class P2PNode:
         if _fresh and _fresh != getattr(self, "_tunnel_host", ""):
             self._tunnel_host = _fresh
             logger.info(f"[TUNNEL] tunnel host is now {_fresh} (re-read tunnel_state.json) - "
-                        f"share this link manually; miners connect to wss://{_fresh}/ws manually")
+                        f"registry announce will publish wss://{_fresh}/ws")
+
+
+    def _registry_settings(self):
+        """(enabled, register_url) from env, then config, then default.
+
+        Env: MCX_REGISTRY_URL, MCX_REGISTRY_ENABLED=0 / MCX_REGISTRY_DISABLE=1.
+        Config: p2p.registry_url / p2p.registry_enabled (node.* accepted).
+        A malformed/non-HTTPS URL disables announce for this cycle with a
+        warning; it never blocks startup or consensus.
+        """
+        try:
+            cfg = getattr(self.node, "config", {}) or {}
+            p2p_cfg = cfg.get("p2p", {}) or {}
+            node_cfg = cfg.get("node", {}) or {}
+            if os.environ.get("MCX_REGISTRY_DISABLE", "").strip().lower() in ("1", "true", "yes", "on"):
+                return False, ""
+            env_enabled = os.environ.get("MCX_REGISTRY_ENABLED", "").strip().lower()
+            if env_enabled in ("0", "false", "no", "off"):
+                return False, ""
+            enabled = p2p_cfg.get("registry_enabled", node_cfg.get("registry_enabled", True))
+            if isinstance(enabled, str):
+                enabled = enabled.strip().lower() not in ("0", "false", "no", "off", "")
+            if not enabled:
+                return False, ""
+            url = (os.environ.get("MCX_REGISTRY_URL", "").strip()
+                   or str(p2p_cfg.get("registry_url") or "").strip()
+                   or str(node_cfg.get("registry_url") or "").strip()
+                   or REGISTRY_DEFAULT_URL)
+            if not _registry_url_ok(url):
+                logger.warning(f"[REGISTRY] refusing registry URL {url!r}: must be https "
+                               f"(http only to loopback); announce disabled this cycle")
+                return False, ""
+            return True, url
+        except Exception:
+            return False, ""
+
+    async def _registry_resolve_public_ip(self) -> str:
+        """Public IP to announce: operator override first, then cache,
+        then auto-detect. Never raises, never blocks the event loop
+        (auto-detect runs in an executor with a hard timeout).
+
+        Precedence: MCX_PUBLIC_IP env (also set by --public-ip),
+        node.public_ip / p2p.public_ip, node.external_ip /
+        p2p.external_ip, import-time EXTERNAL_IP, an already-known
+        self.public_ip, the cached auto-detected address, and finally
+        get_public_ip(). A hostname override is kept separately as
+        _registry_explicit_host so host-only nodes still register.
+        """
+        try:
+            cfg = getattr(self.node, "config", {}) or {}
+            node_cfg = cfg.get("node", {}) or {}
+            p2p_cfg = cfg.get("p2p", {}) or {}
+            candidates = [
+                os.environ.get("MCX_PUBLIC_IP", ""),
+                node_cfg.get("public_ip", ""),
+                p2p_cfg.get("public_ip", ""),
+                node_cfg.get("external_ip", ""),
+                p2p_cfg.get("external_ip", ""),
+                EXTERNAL_IP,
+                getattr(self, "public_ip", "") or "",
+                getattr(self, "_registry_public_ip_cache", "") or "",
+            ]
+            for cand in candidates:
+                ip = _registry_clean_public_ip(cand, allow_non_global=True)
+                if ip:
+                    return ip
+                host = _registry_clean_host(cand)
+                if host:
+                    try:
+                        ipaddress.ip_address(host)
+                    except ValueError:
+                        self._registry_explicit_host = host
+            loop = asyncio.get_running_loop()
+            detected = await asyncio.wait_for(
+                loop.run_in_executor(None, get_public_ip), timeout=12.0)
+            ip = _registry_clean_public_ip(detected)
+            if ip:
+                self._registry_public_ip_cache = ip
+                if not getattr(self, "public_ip", None):
+                    self.public_ip = ip
+                    try:
+                        self._local_ips.add(ip)
+                    except Exception:
+                        pass
+                return ip
+        except Exception:
+            pass
+        return ""
+
+    def _registry_payloads(self, public_ip: str, tunnel_host: str) -> list:
+        """Heartbeat bodies: one per reachable identity.
+
+        The registry worker keys entries by tunnel host OR by IP and
+        rejects a body carrying both ip and host, so a node that has
+        both (port-forwarded AND tunnelled) sends two registrations
+        per heartbeat — {"type": "tunnel", "host": ...} and
+        {"type": "ip", "ip": ...} — each with the same node metadata
+        (node_id, height, miners, peers, version, ports). An explicit
+        non-tunnel hostname override registers as a host entry.
+        """
+        cfg = getattr(self.node, "config", {}) or {}
+        node_cfg = cfg.get("node", {}) or {}
+
+        def _port(key, default):
+            try:
+                v = int(node_cfg.get(key, default))
+                return v if 1 <= v <= 65535 else int(default)
+            except Exception:
+                return int(default)
+
+        ws_port = _port("ws_port", WS_PORT)
+        p2p_port = _port("p2p_port", P2P_PORT)
+        api_port = _port("api_port", API_PORT)
+        explicit_host = _registry_clean_host(getattr(self, "_registry_explicit_host", ""))
+        host = tunnel_host or explicit_host
+        try:
+            miners = len(getattr(self.node, "miner_websockets", {}) or {})
+        except Exception:
+            miners = 0
+        if not miners:
+            try:
+                miners = len(getattr(self.node, "miners", {}) or {})
+            except Exception:
+                miners = 0
+        meta = {
+            "node_id": str(getattr(self.node, "node_id", "") or ""),
+            "height": int(getattr(self.node, "height", 0) or 0),
+            "miners": int(miners),
+            "miners_active": int(miners),
+            "peers": len(getattr(self, "peers", {}) or {}),
+            "peer_count": len(getattr(self, "peers", {}) or {}),
+            "version": VERSION,
+            "chain_id": CHAIN_ID,
+            "ws_port": ws_port,
+            "p2p_port": p2p_port,
+            "api_port": api_port,
+            "timestamp": int(time.time()),
+        }
+        payloads = []
+        if host:
+            payloads.append({
+                **meta,
+                "type": "tunnel",
+                "ip": "",
+                "host": host,
+                "tunnel_host": host,
+                "tunnel": True,
+                "public_ip": public_ip or "",
+                "ws_url": f"wss://{host}/ws",
+                "p2p_ws": f"wss://{host}/p2p",
+            })
+        if public_ip:
+            bracketed = f"[{public_ip}]" if ":" in public_ip else public_ip
+            payloads.append({
+                **meta,
+                "type": "ip",
+                "ip": public_ip,
+                "host": "",
+                "tunnel_host": host or "",
+                "tunnel": bool(host),
+                "public_ip": public_ip,
+                "ws_url": f"ws://{bracketed}:{ws_port}/ws",
+                "p2p": f"{bracketed}:{p2p_port}",
+            })
+        return payloads
+
+    def _registry_peer_endpoint(self, entry, own_ip: str, own_tunnel: str):
+        """Map one /nodes entry to ("ws", url) / ("tcp", host:port) /
+        None. Skips self (node_id, tunnel host, or own IP+port).
+        Dialing itself goes through the existing SSRF-checked
+        _connect_to_peer / _connect_to_peer_ws, so a hostile registry
+        entry cannot make this node dial a private address."""
+        try:
+            if not isinstance(entry, dict):
+                return None
+            entry_id = str(entry.get("node_id") or entry.get("id") or "")
+            own_id = str(getattr(self.node, "node_id", "") or "")
+            if entry_id and own_id and entry_id == own_id:
+                return None
+            tunnel = _registry_clean_host(entry.get("tunnel_host") or "")
+            host = _registry_clean_host(entry.get("host") or entry.get("hostname") or "")
+            ip = _registry_clean_public_ip(entry.get("ip") or entry.get("public_ip") or "")
+            if not tunnel and entry.get("tunnel") and host:
+                tunnel = host
+            if not tunnel and host.endswith(".trycloudflare.com"):
+                tunnel = host
+            if tunnel:
+                if own_tunnel and tunnel == own_tunnel:
+                    return None
+                return ("ws", f"wss://{tunnel}/p2p")
+            p2p_ws = str(entry.get("p2p_ws") or "").strip()
+            if p2p_ws.startswith(("ws://", "wss://")):
+                ws_host = _registry_clean_host(p2p_ws)
+                if ws_host and own_tunnel and ws_host == own_tunnel:
+                    return None
+                return ("ws", p2p_ws)
+            target_host = ip or host
+            if not target_host:
+                p2p_field = str(entry.get("p2p") or "").strip()
+                if p2p_field:
+                    target_host = _registry_clean_host(p2p_field)
+                    if target_host:
+                        try:
+                            ipaddress.ip_address(target_host)
+                            ip = target_host
+                        except ValueError:
+                            pass
+            if not target_host:
+                return None
+            try:
+                port = int(entry.get("p2p_port") or P2P_PORT)
+            except Exception:
+                port = P2P_PORT
+            if not (1 <= port <= 65535):
+                return None
+            cfg = getattr(self.node, "config", {}) or {}
+            try:
+                own_p2p_port = int((cfg.get("node", {}) or {}).get("p2p_port", P2P_PORT))
+            except Exception:
+                own_p2p_port = P2P_PORT
+            if own_ip and target_host == own_ip and port == own_p2p_port:
+                return None
+            if explicit := _registry_clean_host(getattr(self, "_registry_explicit_host", "")):
+                if target_host == explicit and port == own_p2p_port:
+                    return None
+            bracketed = f"[{target_host}]" if ":" in target_host else target_host
+            return ("tcp", f"{bracketed}:{port}")
+        except Exception:
+            return None
+
+    async def _registry_discover_peers(self, session, register_url: str,
+                                       own_ip: str, own_tunnel: str) -> int:
+        """GET /nodes and dial a bounded set of listed peers.
+        Returns how many dials were scheduled. Failures are logged
+        and swallowed; discovery is an extra bootstrap source only,
+        seed/DNS/bootstrap discovery is unchanged."""
+        try:
+            if len(getattr(self, "peers", {}) or {}) >= REGISTRY_DIAL_PEER_CAP:
+                return 0
+            nodes_url = _registry_nodes_url(register_url)
+            if not nodes_url or not _registry_url_ok(nodes_url):
+                return 0
+            timeout = aiohttp.ClientTimeout(total=REGISTRY_HTTP_TIMEOUT_SEC)
+            async with session.get(nodes_url, timeout=timeout) as resp:
+                raw = await resp.content.read(262145)
+                if resp.status < 200 or resp.status >= 300:
+                    logger.warning(f"[REGISTRY] GET {nodes_url} -> HTTP {resp.status}; "
+                                   f"peer discovery skipped this cycle")
+                    return 0
+            if len(raw) > 262144:
+                logger.warning("[REGISTRY] /nodes response too large; discovery skipped")
+                return 0
+            data = json.loads(raw.decode("utf-8", "replace"))
+            entries = []
+            if isinstance(data, dict):
+                for key in ("nodes", "peers", "results"):
+                    if isinstance(data.get(key), list):
+                        entries = data[key]
+                        break
+                else:
+                    entries = [v for v in data.values() if isinstance(v, dict)]
+            elif isinstance(data, list):
+                entries = data
+            def _height(e):
+                try:
+                    return int(e.get("height") or 0) if isinstance(e, dict) else 0
+                except Exception:
+                    return 0
+            entries = sorted([e for e in entries if isinstance(e, dict)],
+                             key=_height, reverse=True)
+            scheduled = 0
+            seen = set()
+            for entry in entries:
+                if scheduled >= REGISTRY_MAX_DIALS:
+                    break
+                try:
+                    endpoint = self._registry_peer_endpoint(entry, own_ip, own_tunnel)
+                except Exception:
+                    continue
+                if not endpoint or endpoint in seen:
+                    continue
+                seen.add(endpoint)
+                kind, target = endpoint
+                try:
+                    if kind == "tcp" and (self._is_peer_connected(target)
+                                          or self._is_banned(address=target)):
+                        continue
+                    if kind == "ws" and self._is_ws_peer_connected(target):
+                        continue
+                except Exception:
+                    continue
+                coro = (self._connect_to_peer_ws(target) if kind == "ws"
+                        else self._connect_to_peer(target))
+                task = asyncio.create_task(coro)
+                try:
+                    self._track_task(task)
+                except Exception:
+                    pass
+                scheduled += 1
+            if scheduled:
+                logger.info(f"[REGISTRY] discovery: dialing {scheduled} listed peer(s) "
+                            f"from {len(entries)} registry entr"
+                            f"{'y' if len(entries) == 1 else 'ies'}")
+            return scheduled
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"[REGISTRY] peer discovery failed ({type(e).__name__}: {e}); "
+                           f"continuing without it")
+            return 0
+
+    async def _registry_announce_once(self, session=None) -> bool:
+        """One heartbeat: POST /register, then GET /nodes discovery.
+        Returns True only when the registry accepted the announce.
+        Every failure is logged and swallowed — registry trouble must
+        never crash or stall the node. No consensus effect."""
+        own_session = session is None
+        try:
+            enabled, url = self._registry_settings()
+            if not enabled:
+                return False
+            try:
+                await self._refresh_tunnel_host()
+            except Exception:
+                pass
+            tunnel_host = _registry_clean_host(getattr(self, "_tunnel_host", ""))
+            if not tunnel_host:
+                # MCX_TUNNEL_HOST / config / tunnel_state.json, same
+                # sources as startup, in case the host appeared later.
+                try:
+                    tunnel_host = _registry_clean_host(
+                        self._resolve_tunnel_host(getattr(self, "_tunnel_p2p_cfg", {}) or {}))
+                    if tunnel_host:
+                        self._tunnel_host = tunnel_host
+                except Exception:
+                    tunnel_host = ""
+            public_ip = await self._registry_resolve_public_ip()
+            payloads = self._registry_payloads(public_ip, tunnel_host)
+            if not payloads:
+                logger.warning("[REGISTRY] no public IP or tunnel host known "
+                               "(set MCX_PUBLIC_IP or MCX_TUNNEL_HOST); "
+                               "announce skipped this cycle")
+                return False
+            if own_session:
+                session = aiohttp.ClientSession()
+            timeout = aiohttp.ClientTimeout(total=REGISTRY_HTTP_TIMEOUT_SEC)
+            ok = False
+            for payload in payloads:
+                try:
+                    async with session.post(url, json=payload, timeout=timeout) as resp:
+                        raw = await resp.content.read(65537)
+                        if 200 <= resp.status < 300:
+                            ok = True
+                            logger.info(f"[REGISTRY] announced type={payload['type']} "
+                                        f"ip={payload['ip'] or '-'} "
+                                        f"host={payload['host'] or '-'} "
+                                        f"height={payload['height']} "
+                                        f"miners={payload['miners']} peers={payload['peers']} "
+                                        f"-> HTTP {resp.status}")
+                        else:
+                            logger.warning(f"[REGISTRY] POST {url} type={payload['type']} "
+                                           f"-> HTTP {resp.status}: "
+                                           f"{raw[:200].decode('utf-8', 'replace')!r}; "
+                                           f"will retry next heartbeat")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.warning(f"[REGISTRY] announce type={payload['type']} failed "
+                                   f"({type(e).__name__}: {e}); will retry next heartbeat")
+            # Discovery runs even if the announce was rejected: a
+            # listed peer set still helps this node join the mesh.
+            await self._registry_discover_peers(session, url, public_ip, tunnel_host)
+            return ok
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"[REGISTRY] heartbeat failed ({type(e).__name__}: {e}); "
+                           f"node continues normally")
+            return False
+        finally:
+            if own_session and session is not None:
+                try:
+                    await session.close()
+                except Exception:
+                    pass
+
+    async def _registry_loop(self):
+        """Registry heartbeat: first announce soon after start (waiting
+        briefly for sync so the first listing carries a real height),
+        then every REGISTRY_INTERVAL_SEC. Background task only; a
+        registry outage just logs and retries next cycle."""
+        try:
+            enabled, _url = self._registry_settings()
+            if not enabled:
+                logger.info("[REGISTRY] announce disabled by config/env")
+                return
+            await asyncio.sleep(float(getattr(self, "_registry_first_delay",
+                                              REGISTRY_FIRST_DELAY_SEC)))
+            deadline = time.monotonic() + float(getattr(
+                self, "_registry_sync_wait", REGISTRY_SYNC_WAIT_SEC))
+            while (not self._discovery_stop.is_set()
+                   and int(getattr(self.node, "height", 0) or 0) <= 0
+                   and time.monotonic() < deadline):
+                await asyncio.sleep(2.0)
+            while not self._discovery_stop.is_set():
+                await self._registry_announce_once()
+                interval = float(getattr(self, "_registry_interval",
+                                         REGISTRY_INTERVAL_SEC))
+                slept = 0.0
+                while slept < interval and not self._discovery_stop.is_set():
+                    step = min(5.0, interval - slept)
+                    await asyncio.sleep(step)
+                    slept += step
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"[REGISTRY] heartbeat loop ended ({type(e).__name__}: {e}); "
+                           f"node continues without registry announce")
 
     async def _resolve_dns_seeds(self) -> List[str]:
         loop = asyncio.get_running_loop()
