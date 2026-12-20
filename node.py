@@ -1263,6 +1263,30 @@ STORAGE_PER_CELL_KB = 10
 GLOBAL_SHRINK_FACTOR = 1.0
 BASE_DENSITY_PPM = 500000
 BASE_TURBULENCE_PPM = 100000
+# GIVE-CHECK (operator policy only, never consensus): after
+# "registered" the node gives the miner a tiny size-5 sample maze
+# seed shared by every miner in the current epoch and checks the
+# miner drew it locally. The node generates that ONE sample per
+# epoch seed and caches root+cells, so checking a miner is a few
+# comparisons, not a maze generation. Optional: old miners that
+# never answer still register, get maze_init and move normally.
+# Env knobs are local load-shed policy; they change no rule,
+# VERSION or genesis.
+def _gc_env_int(_name, _default, _lo, _hi):
+    try:
+        return max(_lo, min(_hi, int(os.environ.get(_name, _default))))
+    except Exception:
+        return _default
+GC_DRAW_SIZE = 5
+GC_DRAW_SAMPLE_N = 16
+GC_DRAW_DENSITY_PPM = MIN_WALL_DENSITY_PPM
+GC_DRAW_TURB_PPM = 0
+GC_DRAW_EPOCH_SEC = _gc_env_int("MUNEX_GC_DRAW_EPOCH_SEC", 300, 30, 86400)
+GC_DRAW_EXPIRY_SEC = _gc_env_int("MUNEX_GC_DRAW_EXPIRY_SEC", 120, 10, 3600)
+GC_MOVE_GLOBAL_PER_MIN = _gc_env_int("MUNEX_GC_MOVE_GLOBAL_PER_MIN", 6000, 60, 1000000)
+GC_MOVE_PER_IP_PER_MIN = _gc_env_int("MUNEX_GC_MOVE_PER_IP_PER_MIN", 2400, 60, 1000000)
+GC_REG_MAZE_CONCURRENCY = _gc_env_int("MUNEX_GC_REG_MAZE_CONCURRENCY", 4, 1, 64)
+GC_REG_MAZE_WAIT_SEC = _gc_env_int("MUNEX_GC_REG_MAZE_WAIT_SEC", 120, 1, 600)
 SNAPSHOT_INTERVAL = 10000
 # R20: snapshot sync — a fresh/far-behind node downloads the state
 # at a recent height plus the tip block instead of every block
@@ -10994,6 +11018,75 @@ def _generate_maze_pure(seed_hex: str, size: int, density_ppm: int, turb_ppm: in
     sparse = dense_to_sparse(maze)
     return sparse
 
+def _gc_cells_bytes(cells) -> bytes:
+    return bytes(1 if c else 0 for c in cells)
+
+def _gc_transcript(secret: str, root: str, cells) -> str:
+    """sha256(secret + root + cells); ":" separators and the raw
+    0/1 cell bytes are the wire contract shared with PC_Miner."""
+    return hashlib.sha256(
+        f"{secret}:{str(root).lower()}:".encode() + _gc_cells_bytes(cells)
+    ).hexdigest()
+
+def _gc_sample_indices(secret_hex: str, size: int, n: int = 16) -> list:
+    """16 distinct flat cell indices derived from the per-miner
+    secret, so two miners in one epoch are asked for different
+    cells and a copied answer does not transfer."""
+    total = int(size) ** 3
+    out, seen, ctr = [], set(), 0
+    while len(out) < min(int(n), total):
+        digest = hashlib.sha256(
+            bytes.fromhex(secret_hex) + ctr.to_bytes(4, "big")).digest()
+        ctr += 1
+        for off in range(0, 32, 4):
+            idx = int.from_bytes(digest[off:off + 4], "big") % total
+            if idx not in seen:
+                seen.add(idx)
+                out.append(idx)
+                if len(out) >= min(int(n), total):
+                    break
+    return out
+
+def _gc_root_and_cells(sparse, indices):
+    """(root, cells-at-indices) for a SparseMaze; root is the same
+    flat-bytes keccak as PoSWConsensus._calculate_maze_root."""
+    size = sparse.size
+    flat = bytearray(size * size * size)
+    for (_x, _y, _z) in sparse.walls:
+        flat[(_z * size + _y) * size + _x] = 1
+    return eth_keccak(bytes(flat)).hex(), [int(flat[i]) for i in indices], bytes(flat)
+
+def _gc_check_response(expected_root, expected_cells, secret, data):
+    """Cheap give-and-check verdict: (ok, reason). No generation,
+    no DB. Malformed input is a fail, never an exception."""
+    try:
+        if not isinstance(data, dict):
+            return False, "malformed"
+        root = data.get("root")
+        cells = data.get("cells")
+        transcript = data.get("transcript")
+        if not isinstance(root, str) or len(root) != 64:
+            return False, "bad_root"
+        try:
+            bytes.fromhex(root)
+        except Exception:
+            return False, "bad_root"
+        if (not isinstance(cells, list) or len(cells) != len(expected_cells)
+                or any(isinstance(c, bool) or c not in (0, 1) for c in cells)):
+            return False, "bad_cells"
+        if not isinstance(transcript, str) or len(transcript) != 64:
+            return False, "bad_transcript"
+        if not hmac.compare_digest(root.lower(), str(expected_root).lower()):
+            return False, "root_mismatch"
+        if list(cells) != list(expected_cells):
+            return False, "cells_mismatch"
+        if not hmac.compare_digest(
+                transcript.lower(), _gc_transcript(secret, root, cells)):
+            return False, "transcript_mismatch"
+        return True, "ok"
+    except Exception:
+        return False, "malformed"
+
 class _R62FallbackGate:
     """R62: serialize the GIL-bound in-process maze fallback.
 
@@ -20407,6 +20500,19 @@ class MicroCoreNode:
         self.subnet_rate_limiter = RateLimiter(max_requests=300, window_seconds=60)
         self.rpc_rate_limiter = RateLimiter(max_requests=30, window_seconds=60)
         self.miner_rate_limiters: Dict[str, RateLimiter] = {}
+        # GIVE-CHECK state (operator policy only): one cached
+        # sample maze per epoch seed, global/per-IP move budgets,
+        # registration maze-gen semaphore, pass/fail counters.
+        self._gc_stats = {"issued": 0, "pass": 0, "fail": 0,
+                          "move_shed": 0, "reg_shed": 0, "sample_gens": 0}
+        self._gc_sample_cache = {}
+        self._gc_sample_lock = None
+        self._gc_move_global = deque()
+        self._gc_move_by_ip = {}
+        self._gc_shed_last_log = 0.0
+        self._gc_reg_sem = None
+        self._gc_reg_waiting = 0
+        self._gc_reg_max_waiting = 0
         self.health_checker = HealthChecker()
         self._start_time = time.time()
         self._sign_timeout_total = 0
@@ -28820,19 +28926,193 @@ class MicroCoreNode:
         except ValueError:
             return client_ip
 
-    async def _miner_path_allowed(self, miner_id: str) -> bool:
+    def _gc_state(self):
+        """Lazily create GIVE-CHECK state (bare/test objects and
+        nodes constructed before this build have no __init__ run)."""
+        if not hasattr(self, "_gc_stats"):
+            self._gc_stats = {"issued": 0, "pass": 0, "fail": 0,
+                              "move_shed": 0, "reg_shed": 0, "sample_gens": 0}
+            self._gc_sample_cache = {}
+            self._gc_sample_lock = None
+            self._gc_move_global = deque()
+            self._gc_move_by_ip = {}
+            self._gc_shed_last_log = 0.0
+            self._gc_reg_sem = None
+            self._gc_reg_waiting = 0
+            self._gc_reg_max_waiting = 0
+        return self._gc_stats
+
+    def _gc_client_ip(self, miner_id, client_ip=None) -> str:
+        if client_ip:
+            return str(client_ip)
+        try:
+            _ws = self.miner_websockets.get(miner_id)
+            _sess = self.ws_sessions.get(_ws) if _ws is not None else None
+            if _sess and _sess.get("client_ip"):
+                return str(_sess["client_ip"])
+        except Exception:
+            pass
+        return "unknown"
+
+    def _gc_move_budget_allowed(self, miner_id, client_ip=None) -> bool:
+        """GIVE-CHECK load shed: global + per-IP move budgets on
+        top of the per-miner budget. Synchronous deque prune/append
+        with no await in between, so it is atomic on the event loop
+        and cheap enough to run before any DB/maze work. A shed
+        move is answered slow_down by the caller; nothing is queued
+        and no miner is disconnected."""
+        stats = self._gc_state()
+        now = time.monotonic()
+        cutoff = now - 60.0
+        glob = self._gc_move_global
+        while glob and glob[0] <= cutoff:
+            glob.popleft()
+        ip = self._gc_client_ip(miner_id, client_ip)
+        per_ip = self._gc_move_by_ip.get(ip)
+        if per_ip is None:
+            if len(self._gc_move_by_ip) >= 10000:
+                # Bound the map: drop IPs whose window has drained.
+                for _k in [k for k, v in self._gc_move_by_ip.items()
+                           if not v or v[-1] <= cutoff]:
+                    self._gc_move_by_ip.pop(_k, None)
+            per_ip = deque()
+            self._gc_move_by_ip[ip] = per_ip
+        while per_ip and per_ip[0] <= cutoff:
+            per_ip.popleft()
+        if len(glob) >= GC_MOVE_GLOBAL_PER_MIN or len(per_ip) >= GC_MOVE_PER_IP_PER_MIN:
+            stats["move_shed"] += 1
+            if now - self._gc_shed_last_log >= 10.0:
+                self._gc_shed_last_log = now
+                logger.warning(
+                    f"[GIVE-CHECK] move load shed: global={len(glob)}/{GC_MOVE_GLOBAL_PER_MIN} "
+                    f"ip={ip} {len(per_ip)}/{GC_MOVE_PER_IP_PER_MIN} shed_total={stats['move_shed']}")
+            return False
+        glob.append(now)
+        per_ip.append(now)
+        return True
+
+    async def _miner_path_allowed(self, miner_id: str, client_ip: str = None) -> bool:
         """MINER-RATE-1: bounded per-miner budget for the mining WS path
         (maze_move + wall_hit_solve), which is exempt from the per-IP
         limiter. Local operator policy only (never consensus). The map is
         bounded: callers have already authenticated, and entries are popped
-        when a miner is removed."""
+        when a miner is removed. GIVE-CHECK: after the per-miner budget,
+        a global + per-IP budget sheds flood load cheaply (slow_down)
+        before any DB or maze work runs."""
         rl = self.miner_rate_limiters.get(miner_id)
         if rl is None:
             if len(self.miner_rate_limiters) >= 10000:
                 return False
             rl = RateLimiter(max_requests=1200, window_seconds=60)
             self.miner_rate_limiters[miner_id] = rl
-        return await rl.is_allowed(miner_id)
+        if not await rl.is_allowed(miner_id):
+            return False
+        return self._gc_move_budget_allowed(miner_id, client_ip)
+
+    async def _gc_sample(self, seed_hex, size, density_ppm, turb_ppm):
+        """ONE cached sample maze per epoch seed: generate once
+        (pool/cache via _ensure_maze_cached), cache root + flat
+        cells, serve every later miner from the cache."""
+        self._gc_state()
+        key = (seed_hex, int(size), int(density_ppm), int(turb_ppm))
+        cached = self._gc_sample_cache.get(key)
+        if cached is not None:
+            return cached
+        if self._gc_sample_lock is None:
+            self._gc_sample_lock = asyncio.Lock()
+        async with self._gc_sample_lock:
+            cached = self._gc_sample_cache.get(key)
+            if cached is not None:
+                return cached
+            sparse = await self.consensus._ensure_maze_cached(
+                seed_hex, int(size), int(density_ppm), int(turb_ppm), urgent=False)
+            root, _cells, flat = _gc_root_and_cells(sparse, [])
+            entry = {"root": root, "flat": flat, "size": int(size)}
+            # Keep only the current + previous epoch samples.
+            if len(self._gc_sample_cache) >= 4:
+                self._gc_sample_cache.pop(next(iter(self._gc_sample_cache)), None)
+            self._gc_sample_cache[key] = entry
+            self._gc_stats["sample_gens"] += 1
+            logger.info(f"[GIVE-CHECK] sample maze generated once seed={seed_hex[:12]}.. "
+                        f"size={size} root={root[:12]}.. gens={self._gc_stats['sample_gens']}")
+            return entry
+
+    async def _send_draw_challenge(self, ws, miner_id, session):
+        """GIVE-CHECK: after "registered", give the miner the epoch
+        sample seed + a per-miner secret + 16 sample indices. Runs
+        as a background task; any failure is logged and registration
+        continues (old miners simply never answer)."""
+        try:
+            self._gc_state()
+            epoch = int(time.time()) // GC_DRAW_EPOCH_SEC
+            seed_hex = hashlib.sha256(
+                f"munex-give-check:{epoch}:{getattr(self, 'node_id', '') or ''}".encode()
+            ).hexdigest()
+            sample = await self._gc_sample(
+                seed_hex, GC_DRAW_SIZE, GC_DRAW_DENSITY_PPM, GC_DRAW_TURB_PPM)
+            secret = secrets.token_hex(16)
+            indices = _gc_sample_indices(secret, GC_DRAW_SIZE, GC_DRAW_SAMPLE_N)
+            cells = [int(sample["flat"][i]) for i in indices]
+            expiry = int(time.time()) + GC_DRAW_EXPIRY_SEC
+            session["draw_challenge"] = {
+                "secret": secret, "seed_hex": seed_hex, "epoch": epoch,
+                "size": GC_DRAW_SIZE, "density_ppm": GC_DRAW_DENSITY_PPM,
+                "turb_ppm": GC_DRAW_TURB_PPM, "sample_indices": indices,
+                "root": sample["root"], "cells": cells, "expiry": expiry,
+                "issued_mono": time.monotonic(),
+            }
+            session["draw_passed"] = False
+            self._gc_stats["issued"] += 1
+            await ws.send_json({
+                "type": "draw_challenge", "miner_id": miner_id,
+                "size": GC_DRAW_SIZE, "seed_hex": seed_hex,
+                "density_ppm": GC_DRAW_DENSITY_PPM, "turb_ppm": GC_DRAW_TURB_PPM,
+                "secret": secret, "sample_indices": indices,
+                "epoch": epoch, "expiry": expiry,
+            })
+            logger.info(f"[GIVE-CHECK] draw_challenge issued miner={miner_id[:16]} epoch={epoch} size={GC_DRAW_SIZE}")
+        except Exception as e:
+            if isinstance(e, (ConnectionResetError, BrokenPipeError)) or "Cannot write to closing transport" in str(e):
+                logger.debug(f"[GIVE-CHECK] draw_challenge send dropped for {miner_id}: {e}")
+            else:
+                logger.warning(f"[GIVE-CHECK] draw_challenge failed for {miner_id} (registration continues): {e}")
+
+    async def _handle_draw_response(self, ws, data, session):
+        """Check a draw_response against the cached epoch sample.
+        One-shot: the challenge is consumed pass or fail. Log-only
+        enforcement -- a fail never disconnects or blocks moves,
+        so old/buggy miners keep working."""
+        stats = self._gc_state()
+        miner_id = data.get("miner_id")
+        if not (session.get("authenticated") and session.get("miner_id") == miner_id):
+            stats["fail"] += 1
+            logger.warning(f"[GIVE-CHECK] draw FAIL miner={str(miner_id)[:16]} reason=not_authenticated")
+            await ws.send_json({"type": "draw_result", "accepted": False, "reason": "not_authenticated"})
+            return
+        chal = session.pop("draw_challenge", None)
+        if chal is None:
+            stats["fail"] += 1
+            logger.warning(f"[GIVE-CHECK] draw FAIL miner={miner_id[:16]} reason=no_challenge")
+            await ws.send_json({"type": "draw_result", "accepted": False, "reason": "no_challenge"})
+            return
+        if time.time() > chal["expiry"]:
+            stats["fail"] += 1
+            session["draw_passed"] = False
+            logger.warning(f"[GIVE-CHECK] draw FAIL miner={miner_id[:16]} epoch={chal['epoch']} reason=expired")
+            await ws.send_json({"type": "draw_result", "accepted": False, "reason": "expired"})
+            return
+        ok, reason = _gc_check_response(chal["root"], chal["cells"], chal["secret"], data)
+        session["draw_passed"] = bool(ok)
+        _ms = (time.monotonic() - chal["issued_mono"]) * 1000.0
+        if ok:
+            stats["pass"] += 1
+            logger.info(f"[GIVE-CHECK] draw PASS miner={miner_id[:16]} epoch={chal['epoch']} "
+                        f"root={chal['root'][:12]}.. in {_ms:.0f}ms pass={stats['pass']} fail={stats['fail']}")
+        else:
+            stats["fail"] += 1
+            logger.warning(f"[GIVE-CHECK] draw FAIL miner={miner_id[:16]} epoch={chal['epoch']} "
+                           f"reason={reason} in {_ms:.0f}ms pass={stats['pass']} fail={stats['fail']}")
+        await ws.send_json({"type": "draw_result", "accepted": bool(ok), "reason": reason})
 
     async def _finish_registration(self, ws, miner_id, session):
         # R44: post-"registered" work runs as a background task so
@@ -28848,7 +29128,36 @@ class MicroCoreNode:
         # and every completion / failure / cancellation a done line.
         _fr_t0 = time.monotonic()
         logger.info(f"[WS] MAZE_INIT start for {miner_id[:16]} maze={str(session.get('maze_id') or '')[:16]}")
+        # GIVE-CHECK: bound concurrent registration maze generation
+        # so a registration flood queues here instead of stampeding
+        # the pool / GIL fallback. Waiters past the wait budget are
+        # shed with slow_down + a retryable error; the miner's
+        # normal reconnect path retries. No check is skipped.
+        self._gc_state()
+        if self._gc_reg_sem is None:
+            self._gc_reg_sem = asyncio.Semaphore(GC_REG_MAZE_CONCURRENCY)
+        _gc_sem = self._gc_reg_sem
+        _gc_acquired = False
+        self._gc_reg_waiting += 1
+        self._gc_reg_max_waiting = max(self._gc_reg_max_waiting, self._gc_reg_waiting)
         try:
+            try:
+                await asyncio.wait_for(_gc_sem.acquire(), timeout=GC_REG_MAZE_WAIT_SEC)
+                _gc_acquired = True
+            except asyncio.TimeoutError:
+                self._gc_stats["reg_shed"] += 1
+                logger.warning(f"[GIVE-CHECK] registration maze-gen shed miner={miner_id[:16]} "
+                               f"waiting={self._gc_reg_waiting} concurrency={GC_REG_MAZE_CONCURRENCY} "
+                               f"shed_total={self._gc_stats['reg_shed']}")
+                try:
+                    await ws.send_json({"type": "slow_down", "message": "Registration busy, retry shortly",
+                                        "retry_after_ms": 5000})
+                    await ws.send_json({"type": "error", "message": "Registration busy, retry shortly"})
+                except Exception:
+                    pass
+                return
+            finally:
+                self._gc_reg_waiting -= 1
             row = await self.consensus._load_or_create_maze(miner_id, session.get("maze_id"))
             if row is None:
                 await ws.send_json({"type": "error", "message": "Maze already in use by another miner"})
@@ -28927,6 +29236,12 @@ class MicroCoreNode:
             _m = self._registering_miners.get(miner_id)
             if _m is not None and _m[1] is ws:
                 self._registering_miners.pop(miner_id, None)
+            # GIVE-CHECK: release the registration maze-gen slot.
+            try:
+                if _gc_acquired:
+                    _gc_sem.release()
+            except Exception:
+                pass
 
     async def _handle_ws_message(self, ws, data: dict, client_ip: str):
         session = self.ws_sessions.get(ws)
@@ -29127,12 +29442,19 @@ class MicroCoreNode:
                 self.miner_websockets[miner_id] = ws
                 self._next_block_time = min(self._next_block_time, time.time() + 0.3)
                 await ws.send_json({"type": "registered", "confirmed_balance": 0})
+                # GIVE-CHECK: optional draw challenge, background so
+                # maze_init generation is never delayed by it. Old
+                # miners ignore it and keep working.
+                _draw = asyncio.create_task(self._send_draw_challenge(ws, miner_id, session)); session["tasks"].add(_draw); _draw.add_done_callback(session["tasks"].discard)
                 # R44: registration in flight - cleanup_miners must
                 # not deactivate this miner while maze generation runs.
                 self._registering_miners[miner_id] = (time.monotonic(), ws)
                 _finish = asyncio.create_task(self._finish_registration(ws, miner_id, session)); session["tasks"].add(_finish); _finish.add_done_callback(session["tasks"].discard)
             else:
                 await ws.send_json({"type": "registration_failed", "error": "Challenge failed"})
+
+        elif msg_type == "draw_response":
+            await self._handle_draw_response(ws, data, session)
 
         elif msg_type == "maze_move":
             try:
@@ -29204,8 +29526,9 @@ class MicroCoreNode:
                         if not _own_row or str(_own_row.get("minerid") or "") != miner_id:
                             await ws.send_json({"type": "error", "message": "Maze not owned by miner"})
                             return
-                        if not await self._miner_path_allowed(miner_id):
-                            await ws.send_json({"type": "error", "message": "Rate limit exceeded"})
+                        if not await self._miner_path_allowed(miner_id, client_ip):
+                            await ws.send_json({"type": "slow_down", "message": "Rate limit exceeded",
+                                                "retry_after_ms": 250})
                             return
                         _pre_row = await self.maze_repo.get_for_miner(miner_id, maze_id)
                         _pre_growthcount = int(_pre_row["growthcount"]) if _pre_row else 0
@@ -29379,8 +29702,9 @@ class MicroCoreNode:
             if not _own_row or str(_own_row.get("minerid") or "") != miner_id:
                 await ws.send_json({"type": "wall_hit_solved", "accepted": False, "error": "Maze not owned by miner"})
                 return
-            if not await self._miner_path_allowed(miner_id):
-                await ws.send_json({"type": "wall_hit_solved", "accepted": False, "error": "Rate limit exceeded"})
+            if not await self._miner_path_allowed(miner_id, client_ip):
+                await ws.send_json({"type": "wall_hit_solved", "accepted": False, "error": "Rate limit exceeded",
+                                    "slow_down": True, "retry_after_ms": 250})
                 return
             pending = self.consensus._pending_pow.get(maze_id)
             accepted = False
