@@ -12451,6 +12451,10 @@ class PoSWConsensus:
                 self._heal_reset_if_moved(block_id)
                 if self._heal_active(block_id):
                     self._heal_prune_pending()
+                    _ps = getattr(self, "_produce_stage", None)
+                    _ps_at = float(getattr(self, "_produce_stage_at", 0.0) or 0.0)
+                    if _ps and _ps_at and time.monotonic() - _ps_at > 180.0:
+                        logger.warning(f"[FLOOD-VERIFY] produce stage={_ps} for {time.monotonic() - _ps_at:.0f}s at height {block_id} (attempt bound 420s will recover)")
             except Exception as _hw_e:
                 logger.warning(f"[AUTO-HEAL] watchdog error ({_hw_e})")
 
@@ -12508,6 +12512,15 @@ class PoSWConsensus:
         return True
 
     def _disable_maze_pool(self, reason):
+        # FLOOD-VERIFY (log13): 1244 disable calls in 5150s -- every
+        # flooded pre-warm batch that hit the shutdown pool re-disabled
+        # it, extending the 120s cooldown forever and inflating the
+        # break count, so the pool never got its retry window while
+        # batches kept arriving. Idempotent within a cooldown: the
+        # first break sets the window, repeats are suppressed.
+        if getattr(self, "_pool_disabled", False) and time.monotonic() < getattr(self, "_pool_disabled_until", 0.0):
+            self._pool_disable_suppressed = int(getattr(self, "_pool_disable_suppressed", 0) or 0) + 1
+            return
         self._pool_disabled = True
         self._pool_disabled_until = time.monotonic() + 120.0
         self._pool_break_count = int(getattr(self, "_pool_break_count", 0) or 0) + 1
@@ -12547,6 +12560,16 @@ class PoSWConsensus:
                 # Clearing it on rebuild let an import-path prewarm
                 # re-arm the 300 s wait on a still-dead pool.
                 _r52_old = getattr(self, "_maze_pool", None)
+                # FLOOD-VERIFY (log13): rebuilding shut the old pool
+                # down while flooded pre-warm batches still held a
+                # reference and were submitting to it -- every such
+                # submit raised "cannot schedule new futures after
+                # shutdown" and re-disabled the pool (1244 breaks).
+                # Only rebuild when no pool future is in flight;
+                # otherwise keep serving on the existing pool.
+                if _r52_old is not None and any(
+                        not _pf.done() for _pf in list(getattr(self, "_prewarm_pool_futs", {}).values())):
+                    return _r52_old
                 if _r52_old is not None:
                     try:
                         _r52_old.shutdown(wait=False, cancel_futures=True)
@@ -12740,12 +12763,18 @@ class PoSWConsensus:
                     _f.set_result(None)
             try:
                 for _k in _mine:
+                    # FLOOD-VERIFY: pool disabled/replaced mid-batch
+                    # (another batch broke it) -- submitting to the
+                    # shutdown pool only manufactures break spam.
+                    if self._pool_is_disabled() or getattr(self, "_maze_pool", None) is not _pool:
+                        break
                     _pf = _loop.run_in_executor(_pool, _maze_gen_worker, _k)
                     _ss4_pool_futs[_k] = _pf
                     self._prewarm_pool_futs[_k] = _pf
                     _pf.add_done_callback(lambda _pf2, _k2=_k: _ss4_store(_k2, _pf2))
+                _submitted = [_k for _k in _mine if _k in _ss4_pool_futs]
                 _results = await asyncio.wait_for(asyncio.gather(
-                    *[_ss4_pool_futs[_k] for _k in _mine],
+                    *[_ss4_pool_futs[_k] for _k in _submitted],
                     return_exceptions=True), timeout=_r66_cap)
             except asyncio.TimeoutError:
                 # R59: the pool never delivered (wedged pool) - the
@@ -12756,11 +12785,11 @@ class PoSWConsensus:
                 # (a TimeoutError result) - retrying in the same
                 # wedged pool would hang the same way.
                 logger.error(f"[R59] pre-warm gather timed out after {_R59_INPROCESS_GEN_CAP_S}s for {len(_mine)} key(s) - pool wedged, keys stay uncached")
-                _results = [TimeoutError("R59 pre-warm gather timeout") for _k in _mine]
+                _results = [TimeoutError("R59 pre-warm gather timeout") for _k in _submitted]
             except asyncio.CancelledError:
                 _r37_resolve_mine()
                 raise
-            for _k, _r in zip(_mine, _results):
+            for _k, _r in zip(_submitted, _results):
                 # R54 (CANCELLED-1): CancelledError is a BaseException,
                 # not an Exception (Python 3.8+), so the old check let
                 # it fall through to the unpack below and raised
@@ -12871,6 +12900,18 @@ class PoSWConsensus:
         until done; verify awaits the pool single-flight for a cold
         key (_ensure_maze_cached, R37 F3), so nothing is skipped if
         the background task is slow."""
+        # FLOOD-VERIFY (log13): 3051 pre-warm batches in 5150s.
+        # Background warming is speculative -- verify generates on
+        # demand via single-flight -- so cap concurrent background
+        # batches and drop excess instead of flooding the pool and
+        # evicting the cache the seal path needs.
+        _active = [t for t in self._prewarm_tasks if not t.done()]
+        if len(_active) >= 2:
+            _now = time.monotonic()
+            if _now - float(getattr(self, "_prewarm_drop_log_at", 0.0) or 0.0) > 60.0:
+                self._prewarm_drop_log_at = _now
+                logger.warning(f"[FLOOD-VERIFY] background pre-warm dropped ({len(_active)} batches active, {len(keys or [])} keys; verify generates on demand)")
+            return None
         _task = asyncio.create_task(self._prewarm_mazes(keys))
         self._prewarm_tasks.add(_task)
         _task.add_done_callback(self._prewarm_task_done)
@@ -14365,6 +14406,8 @@ class PoSWConsensus:
             return False
 
     async def produce_block(self) -> bool:
+        self._produce_stage = "start"
+        self._produce_stage_at = time.monotonic()
         now = time.time()
         if now < self.node._next_block_time:
             return False
@@ -14531,6 +14574,7 @@ class PoSWConsensus:
                     continue
                 candidate_rows.append(_row)
                 _seen.add(_mid)
+            self._produce_stage = "candidates"
             logger.info(f"[R64-ELIG] block {block_id}: {len(candidate_rows)} online+active candidate(s), excluded offline={_r64_excl_offline} idle={_r64_excl_idle} notready={_r64_excl_notready} (active cutoff height {_r64_cutoff})")
             # AUTO-HEAL: stuck height -> draw only from small,
             # non-failed candidates (see _heal_filter_candidates).
@@ -14926,10 +14970,29 @@ class PoSWConsensus:
             _r29_rank_winner = str(_r29_passing[rank][1].get("maze_id", "")) if 0 <= rank < len(_r29_passing) else None
             _r29_winner_in = any(str(_rr[1].get("maze_id", "")) == str(winner) for _rr in _r29_passing)
             if not _r29_passing or not _r29_winner_in or (_r29_rank_winner != str(winner) and not _r29_takeover):
-                logger.warning(f"[SEAL-STALE-ELECT-1] block {block_id}: re-resolved sizes change the draw (winner {str(winner)[:16]} rank-winner {_r29_rank_winner}) — stale election, skipping round")
-                self._heal_note_failure(block_id, None, "stale election")
-                self.node._next_block_time = time.time() + BLOCK_TIME
-                return False
+                # FLOOD-VERIFY (30-miner mini chain): with many
+                # candidates growing/shrinking every block, live-size
+                # draw vs re-resolved sealed-size draw differ almost
+                # every round at high rank -- skipping burned a full
+                # BLOCK_TIME each time and heal never sealed. Adopt
+                # the re-resolved rank winner instead: sealed draw
+                # candidates below are exactly _r29_pos, so verify's
+                # winner==passing[rank] still holds. Only skip if
+                # that winner is not hosted here / foreign-live.
+                _r29_new_row = _r29_passing[rank][1] if 0 <= rank < len(_r29_passing) else None
+                _r29_new_mid = str((_r29_new_row or {}).get("minerid", "") or "")
+                if _r29_new_row is not None and _r29_new_mid and (_r29_new_mid in self.node.miner_websockets or _r29_new_mid in _r64_foreign):
+                    logger.warning(f"[FLOOD-VERIFY] block {block_id}: re-resolved draw winner {_r29_rank_winner[:16]} != live winner {str(winner)[:16]} - re-electing re-resolved winner at rank {rank} instead of skipping round")
+                    winner = str(_r29_new_row.get("maze_id", ""))
+                    winner_miner_id = _r29_new_mid
+                    winner_row = _r29_new_row
+                    _r50_host_peer = self.node._r50_foreign_host_peer(winner_miner_id) if winner_miner_id else None
+                    _r50_foreign_winner = bool(_r50_host_peer is not None and winner_miner_id not in self.node.miner_websockets)
+                else:
+                    logger.warning(f"[SEAL-STALE-ELECT-1] block {block_id}: re-resolved sizes change the draw (winner {str(winner)[:16]} rank-winner {_r29_rank_winner}) — stale election, skipping round")
+                    self._heal_note_failure(block_id, None, "stale election")
+                    self.node._next_block_time = time.time() + 5.0
+                    return False
             _pos = _r29_pos
             passing = _r29_passing
             for _t, _rr in passing:
@@ -15405,6 +15468,7 @@ class PoSWConsensus:
                     self._prewarm_background(_sv_keys)
             except Exception as _sv_pw_e:
                 logger.warning(f"[SEAL-STALL-2] pre-warm start failed block {block_id}: {_sv_pw_e}")
+            self._produce_stage = "signing"
             logger.info(f"[PoSW] Sending produce_block to winning miner {winner_miner_id[:16]}")
             try:
                 future = asyncio.get_event_loop().create_future()
@@ -16091,7 +16155,26 @@ class PoSWConsensus:
 
                 await self._update_global_shrink_factor()
 
-                await self.produce_block()
+                # FLOOD-VERIFY (log13): produce_block hung >5150s
+                # (R59 fired 3x at 1800s) while auto-heal only pruned
+                # pending -- the watchdog never recovered the loop.
+                # Bound one attempt; on timeout cancel it, arm heal,
+                # cancel obsolete generation and redraw. A late
+                # signature still seals via _late_sign_hold at the
+                # top of the next attempt; height is re-read there,
+                # so a seal that landed before cancel cannot double.
+                try:
+                    await asyncio.wait_for(self.produce_block(), timeout=420.0)
+                except asyncio.TimeoutError:
+                    _stage = getattr(self, "_produce_stage", "?")
+                    logger.error(f"[FLOOD-VERIFY] produce_block attempt timed out after 420s at stage={_stage} height={self.node.height} - cancelling attempt, arming auto-heal, redrawing")
+                    try:
+                        self._heal_note_failure(int(self.node.height), None, f"produce timeout stage={_stage}")
+                        self._cancel_obsolete_prewarm()
+                        self._heal_prune_pending()
+                    except Exception:
+                        pass
+                    self.node._next_block_time = time.time() + 5.0
 
                 # R34 (d): instrument the tick so a late draw
                 # decomposes exactly: log when the shrink/ghost
@@ -24307,7 +24390,12 @@ class MicroCoreNode:
             # fallback mode background pre-warm is a no-op and verify
             # generates on demand through the gate, as before).
             try:
-                if _bi + 1 < len(sorted_blocks) and int(sorted_blocks[_bi + 1].get("id", -1)) == int(b.get("id", -2)) + 1:
+                # FLOOD-VERIFY (log13): peer re-delivered 50-block
+                # batches 398x; pipelining warmed EVERY next block
+                # even when already present below the tip, flooding
+                # the pool with obsolete keys. Only warm a next
+                # block this node still has to verify.
+                if _bi + 1 < len(sorted_blocks) and int(sorted_blocks[_bi + 1].get("id", -1)) == int(b.get("id", -2)) + 1 and int(sorted_blocks[_bi + 1].get("id", -1)) >= int(self.height):
                     self.consensus._prewarm_background(
                         self.consensus._maze_keys_for_block(sorted_blocks[_bi + 1]))
             except Exception:
@@ -24438,8 +24526,8 @@ class MicroCoreNode:
                     _r49_bid = -1
                 if _r49_keys and _r49_bid >= int(self.height):
                     await self._r49_prewarm_before_import(_r49_keys, _what, _r49_stale_max_id=_r49_bid)
-                elif _r49_keys:
-                    self.consensus._prewarm_background(_r49_keys)
+                # FLOOD-VERIFY: below-tip blocks are never verified;
+                # warming their keys is pure pool flood (log13).
         except Exception as _e:
             logger.warning(f"[R35] receive pre-warm failed ({_e}) — verify will generate in-process")
         # R31 (F10): single-flight import lock (see import_blocks).
@@ -26484,9 +26572,18 @@ class MicroCoreNode:
             logger.warning(f"[WS] No websocket for miner {miner_id}")
             return False
         try:
-            await ws.send_str(json.dumps(message))
+            # FLOOD-VERIFY (log13): unbounded ws send -- a dead or
+            # flooded miner socket (30 miners, one SIG-FAIL spamming
+            # 6116x) can park produce_block forever with no lottery
+            # log and no seal. Bound it; timeout = delivery failure.
+            await asyncio.wait_for(ws.send_str(json.dumps(message)), timeout=10.0)
             logger.debug(f"[WS] Sent to {miner_id}: {message.get('type')}")
             return True
+        except asyncio.TimeoutError:
+            logger.warning(f"[WS] Send to {miner_id} timed out after 10s ({message.get('type')}) - delivery failure, dropping socket")
+            if miner_id in self.miner_websockets:
+                del self.miner_websockets[miner_id]
+            return False
         except Exception as e:
             # R50 (noise-4): a dead transport is a disconnect, not an
             # error -- same R24 quiet rule as the WS handler reply path.
