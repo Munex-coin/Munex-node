@@ -11703,7 +11703,15 @@ class PoSWConsensus:
                 logger.info(f"[R34] per-move gen size={size} hit={_r34_hit} took {_r34_dt:.1f}s")
 
             if not (0 <= nx < size and 0 <= ny < size and 0 <= nz < size):
-                return False, "Out of bounds", {}
+                # OOB-SHRINK-1: tick ghost shrink relocates silently;
+                # carry authoritative position/size/nonce so the miner
+                # adopts node truth and resyncs instead of looping.
+                return False, "Out of bounds", {
+                    "position": [sx, sy, sz], "size": size,
+                    "goal": [int(row["goalx"]), int(row["goaly"]), int(row["goalz"])],
+                    "movenonce": int(row["movenonce"]),
+                    "growthcount": int(row["growthcount"]),
+                }
             if maze[nz][ny][nx]:
                 wall_seed = eth_keccak(
                     b"MCXPOGWALLV1"
@@ -11806,6 +11814,8 @@ class PoSWConsensus:
                 "position": (nx, ny, nz),
                 "movenonce": move_nonce,
                 "caught": caught,
+                "size": size,
+                "growthcount": int(row["growthcount"]),
             }
             if caught:
                 new_params = self._compute_new_maze_params(dict(row), self.node.height, eth_keccak(direction.encode() + move_nonce.to_bytes(8, "big")))
@@ -30114,7 +30124,7 @@ class MicroCoreNode:
                     return
                 # keyed by miner_id, so an unauthenticated peer must never be
                 if not (session.get("authenticated") and session.get("miner_id") == miner_id):
-                    await ws.send_json({"type": "error", "message": "Not authenticated as miner"})
+                    await ws.send_json({"type": "error", "message": "Not authenticated as miner", "code": "auth_required"})
                     return
                 _inflight_since = self.consensus._inflight_moves.get(miner_id)
                 if _inflight_since is not None:
@@ -30496,7 +30506,7 @@ class MicroCoreNode:
                 await ws.send_json({"type": "error", "message": "Missing fields"})
                 return
             if not (session.get("authenticated") and session.get("miner_id") == miner_id):
-                await ws.send_json({"type": "error", "message": "Not authenticated as miner"})
+                await ws.send_json({"type": "error", "message": "Not authenticated as miner", "code": "auth_required"})
                 return
             if target_height < self.height + 1 or target_height > self.height + 2:
                 await ws.send_json({"type": "error", "message": "Commit window is [height+1, height+2]"})
@@ -30514,7 +30524,7 @@ class MicroCoreNode:
                 await ws.send_json({"type": "error", "message": "Missing fields"})
                 return
             if not (session.get("authenticated") and session.get("miner_id") == miner_id):
-                await ws.send_json({"type": "error", "message": "Not authenticated as miner"})
+                await ws.send_json({"type": "error", "message": "Not authenticated as miner", "code": "auth_required"})
                 return
             if target_height <= self.height:
                 await ws.send_json({"type": "error", "message": "Reveal too late"})
@@ -30555,7 +30565,7 @@ class MicroCoreNode:
             if (not isinstance(miner_id, str) or not isinstance(maze_id, str)
                     or len(miner_id) > 128 or len(maze_id) > 192
                     or not (session.get("authenticated") and session.get("miner_id") == miner_id)):
-                await ws.send_json({"type": "error", "message": "Not authenticated as miner"})
+                await ws.send_json({"type": "error", "message": "Not authenticated as miner", "code": "auth_required"})
                 return
             if ws.closed:
                 return
