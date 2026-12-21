@@ -29823,11 +29823,8 @@ class MicroCoreNode:
                 row["seed"], row["size"], int(row["walldensityppm"]), int(row["turbulenceppm"]), urgent=True
             )
             maze = sparse_to_dense(sparse_maze)
-            maze_id_init = row.get("maze_id") or miner_id
-            sealed_init = self.consensus._sealed_walls.get(maze_id_init, set())
-            for sx, sy, sz in sealed_init:
-                if 0 <= sz < row["size"] and 0 <= sy < row["size"] and 0 <= sx < row["size"]:
-                    maze[sz][sy][sx] = 1
+            # NO-PATH-1: sealed walls not baked into wire maze (cosmetic;
+            # process_move enforces static maze only).
             start = (row["posx"], row["posy"], row["posz"])
             goal = (row["goalx"], row["goaly"], row["goalz"])
             maze_id = row.get("maze_id") or miner_id
@@ -30472,10 +30469,7 @@ class MicroCoreNode:
                                     row_data["seed"], sz, int(row_data["walldensityppm"]),
                                     int(row_data["turbulenceppm"]), urgent=True)
                                 maze_arr = sparse_to_dense(sp)
-                                sealed_here = self.consensus._sealed_walls.get(maze_id, set())
-                                for wx, wy, wz in sealed_here:
-                                    if 0 <= wz < sz and 0 <= wy < sz and 0 <= wx < sz:
-                                        maze_arr[wz][wy][wx] = 1
+                                # NO-PATH-1: no sealed walls in wire maze.
                                 reply["maze"] = maze_arr
                         except Exception:
                             pass
@@ -30605,10 +30599,8 @@ class MicroCoreNode:
                 maze_array = sparse_to_dense(sparse_maze)
                 sx, sy, sz = row["posx"], row["posy"], row["posz"]
                 gx, gy, gz = row["goalx"], row["goaly"], row["goalz"]
-                sealed = self.consensus._sealed_walls.get(maze_id, set())
-                for wx, wy, wz in sealed:
-                    if 0 <= wz < size and 0 <= wy < size and 0 <= wx < size:
-                        maze_array[wz][wy][wx] = 1
+                # NO-PATH-1: no sealed walls in wire maze; nearest-open
+                # repair below now only fires for static wall / OOB.
                 if not (0 <= sx < size and 0 <= sy < size and 0 <= sz < size) or maze_array[sz][sy][sx] == 1:
                     sx, sy, sz = self.consensus._find_nearest_open(maze_array, size, sx, sy, sz)
                     await self.maze_repo.upsert({**dict(row), "posx": sx, "posy": sy, "posz": sz, "updatedat": int(time.time())})
