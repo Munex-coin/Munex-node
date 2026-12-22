@@ -30914,8 +30914,10 @@ class MicroCoreNode:
             if not wallet:
                 await ws.send_json({"type": "balance", "balance": 0, "error": "Missing wallet"})
                 return
-            bal = await self.get_balance(wallet.lower() if isinstance(wallet, str) else wallet)
-            await ws.send_json({"type": "balance", "balance": bal})
+            _w = wallet.lower() if isinstance(wallet, str) else wallet
+            bal = await self.get_balance(_w)
+            _nonce = max(await self._get_confirmed_nonce(_w), self.mempool.get_nonce(_w))
+            await ws.send_json({"type": "balance", "balance": bal, "wallet": _w, "nonce": _nonce})
 
         elif msg_type == "get_balances":
             wallets = data.get("wallets")
