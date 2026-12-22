@@ -6611,23 +6611,76 @@ class TransactionRepo:
         return await self.db.fetch(query, wallet, wallet, limit)
 
 class BalanceRepo:
-    def __init__(self, db): self.db = db
+    # BALANCE-FAST: display cache (2s TTL) + one-query batch reads.
+    # Authoritative get() always reads DB (seal/tx paths unchanged);
+    # only WS/RPC display reads use the cache. Writes through this
+    # repo update the cache; direct-DB writers (snapshot import)
+    # are covered by the short TTL. No consensus change.
+    _CACHE_TTL = 2.0
+    _CACHE_MAX = 8192
+    def __init__(self, db):
+        self.db = db
+        self._cache = {}
+    def _cache_put(self, w, bal):
+        if len(self._cache) >= self._CACHE_MAX:
+            self._cache.clear()
+        self._cache[w] = (int(bal or 0), time.monotonic())
     async def get(self, wallet):
+        w = wallet.lower() if isinstance(wallet, str) else wallet
         query = "SELECT bal FROM balances WHERE wallet = ?" if self.db.db_type == "sqlite" else "SELECT bal FROM balances WHERE wallet = $1"
-        row = await self.db.fetchrow(query, wallet.lower() if isinstance(wallet, str) else wallet)
-        return row['bal'] if row else 0
+        row = await self.db.fetchrow(query, w)
+        bal = row['bal'] if row else 0
+        if isinstance(w, str):
+            self._cache_put(w, bal)
+        return bal
+    async def get_cached(self, wallet):
+        w = wallet.lower() if isinstance(wallet, str) else wallet
+        hit = self._cache.get(w) if isinstance(w, str) else None
+        if hit is not None and time.monotonic() - hit[1] < self._CACHE_TTL:
+            return hit[0]
+        return await self.get(w)
+    async def get_many_cached(self, wallets):
+        # One indexed query for all cache misses (rich list was
+        # 36+ separate get_balance round-trips sharing one
+        # 60/min proxy-IP rate bucket).
+        out = {}
+        misses = []
+        now = time.monotonic()
+        for wallet in wallets:
+            w = wallet.lower() if isinstance(wallet, str) else wallet
+            if not isinstance(w, str) or w in out or w in misses:
+                continue
+            hit = self._cache.get(w)
+            if hit is not None and now - hit[1] < self._CACHE_TTL:
+                out[w] = hit[0]
+            else:
+                misses.append(w)
+        if misses:
+            if self.db.db_type == "sqlite":
+                ph = ",".join("?" for _ in misses)
+                rows = await self.db.fetch(f"SELECT wallet, bal FROM balances WHERE wallet IN ({ph})", *misses)
+            else:
+                rows = await self.db.fetch("SELECT wallet, bal FROM balances WHERE wallet = ANY($1)", misses)
+            found = {r['wallet']: int(r['bal'] or 0) for r in rows}
+            for w in misses:
+                bal = found.get(w, 0)
+                out[w] = bal
+                self._cache_put(w, bal)
+        return out
     async def set(self, wallet, amount):
         w = wallet.lower() if isinstance(wallet, str) else wallet
         if self.db.db_type == "sqlite":
             await self.db.execute_dml("INSERT OR REPLACE INTO balances (wallet, bal) VALUES (?,?)", w, amount)
         else:
             await self.db.execute_dml("INSERT INTO balances (wallet, bal, updated_at) VALUES ($1,$2,NOW()) ON CONFLICT (wallet) DO UPDATE SET bal = $2, updated_at = NOW()", w, amount)
+        self._cache_put(w, amount)
     async def add(self, wallet, amount):
         w = wallet.lower() if isinstance(wallet, str) else wallet
         if self.db.db_type == "sqlite":
             await self.set(w, await self.get(w) + amount)
         else:
             await self.db.execute_dml("INSERT INTO balances (wallet, bal) VALUES ($1,$2) ON CONFLICT (wallet) DO UPDATE SET bal = balances.bal + $2, updated_at = NOW()", w, amount)
+            self._cache.pop(w, None)
     async def subtract(self, wallet, amount):
         w = wallet.lower() if isinstance(wallet, str) else wallet
         current = await self.get(w)
@@ -12906,7 +12959,7 @@ class PoSWConsensus:
         # batches and drop excess instead of flooding the pool and
         # evicting the cache the seal path needs.
         _active = [t for t in self._prewarm_tasks if not t.done()]
-        if len(_active) >= 2:
+        if len(_active) >= 1:  # BALANCE-FAST: 1 speculative batch max; verify on demand
             _now = time.monotonic()
             if _now - float(getattr(self, "_prewarm_drop_log_at", 0.0) or 0.0) > 60.0:
                 self._prewarm_drop_log_at = _now
@@ -21105,6 +21158,11 @@ class MicroCoreNode:
         self._ws_rate_limit_log: Dict[str, list] = {}
         self.subnet_rate_limiter = RateLimiter(max_requests=300, window_seconds=60)
         self.rpc_rate_limiter = RateLimiter(max_requests=30, window_seconds=60)
+        # BALANCE-FAST: cheap indexed reads get their own bucket.
+        # Explorer/wallet users share the proxy IP, so the shared
+        # 60/min bucket starved balance loading (rich list alone
+        # needs 36+ calls). Heavy messages keep 60/min.
+        self.cheap_read_limiter = RateLimiter(max_requests=600, window_seconds=60)
         self.miner_rate_limiters: Dict[str, RateLimiter] = {}
         # GIVE-CHECK state (operator policy only): one cached
         # sample maze per epoch seed, global/per-IP move budgets,
@@ -23961,7 +24019,10 @@ class MicroCoreNode:
             logger.debug(f"[DB] Wallet case normalization skipped: {e}")
 
     async def get_balance(self, wallet: str) -> int:
-        return await self.balance_repo.get(wallet)
+        return await self.balance_repo.get_cached(wallet)
+
+    async def get_balances(self, wallets) -> dict:
+        return await self.balance_repo.get_many_cached(wallets)
 
     async def get_token_balance(self, token: str, wallet: str) -> int:
         return await self.token_balance_repo.get(token, wallet)
@@ -27969,7 +28030,7 @@ class MicroCoreNode:
                 pass
 
         for _rl in (self.rate_limiter, self.subnet_rate_limiter,
-                    self.rpc_rate_limiter):
+                    self.rpc_rate_limiter, self.cheap_read_limiter):
             _ct = getattr(_rl, '_cleanup_task', None)
             if _ct is not None and not _ct.done():
                 _ct.cancel()
@@ -28292,7 +28353,8 @@ class MicroCoreNode:
                                 _rl_key = client_ip
                                 if session and session.get("authenticated") and session.get("miner_id"):
                                     _rl_key = "miner:" + str(session["miner_id"])
-                                allowed = await self.rate_limiter.is_allowed(_rl_key)
+                                _cheap = msg_type in ("get_balance", "get_balances", "get_status")
+                                allowed = await (self.cheap_read_limiter if _cheap else self.rate_limiter).is_allowed(_rl_key)
                                 if not allowed:
                                     # POLISH-2: throttled refusal log (once
                                     # per 60 s per key, with the count since
@@ -30855,6 +30917,14 @@ class MicroCoreNode:
             bal = await self.get_balance(wallet.lower() if isinstance(wallet, str) else wallet)
             await ws.send_json({"type": "balance", "balance": bal})
 
+        elif msg_type == "get_balances":
+            wallets = data.get("wallets")
+            if not isinstance(wallets, list) or not wallets:
+                await ws.send_json({"type": "balances", "balances": {}, "error": "Missing wallets"})
+                return
+            bals = await self.get_balances(wallets[:200])
+            await ws.send_json({"type": "balances", "balances": bals})
+
         elif msg_type == "get_status":
             status = {"height": self.height, "peers": self.p2p.get_peer_count() if self.p2p else 0, "miners": len(self.miners), "version": VERSION}
             await ws.send_json({"type": "status", "data": status})
@@ -31236,6 +31306,7 @@ class MicroCoreNode:
         await self.rate_limiter.start_cleanup()
         await self.subnet_rate_limiter.start_cleanup()
         await self.rpc_rate_limiter.start_cleanup()
+        await self.cheap_read_limiter.start_cleanup()
 
         _chain_ready = await self.ensure_genesis()
         if getattr(self, "genesis_hash", None) and _expected_genesis_pin(self.config) is None:
