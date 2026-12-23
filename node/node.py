@@ -29052,13 +29052,12 @@ class MicroCoreNode:
                 # Connected peers (TCP + WS) are listed; existing
                 # fields (node_id/url/last_seen/height) unchanged.
                 for addr, info in getattr(self.p2p, 'peers', {}).items():
-                    _entry = {"node_id": getattr(info, 'node_id', addr), "url": getattr(info, 'address', addr), "last_seen": getattr(info, 'last_seen', 0), "height": int(getattr(info, 'height', 0) or 0), "transport": getattr(info, 'transport', 'tcp')}
+                    _entry = {"node_id": getattr(info, 'node_id', addr), "url": getattr(info, 'address', addr), "last_seen": getattr(info, 'last_seen', 0), "height": int(getattr(info, 'height', 0) or 0), "transport": getattr(info, 'transport', 'tcp'), "p2p_port": int(getattr(info, 'p2p_port', P2P_PORT) or P2P_PORT), "version": str(getattr(info, 'version', '') or '')}
                     if getattr(info, 'p2p_ws', ''):
                         _entry["p2p_ws"] = info.p2p_ws
                     peers.append(_entry)
-            _api_port = self.config.get('node', {}).get('api_port', API_PORT)
-            peers.append({"node_id": "self", "url": f"http://127.0.0.1:{_api_port}/rpc", "last_seen": time.time(), "height": self.height})
-            return web.json_response({"peers": peers, "total": len(peers)})
+            _self = {"node_id": str(getattr(self, 'node_id', '') or ''), "height": self.height, "miners": len(getattr(self, 'miner_websockets', {}) or {}), "peers": len(peers), "version": VERSION, "last_seen": time.time()}
+            return web.json_response({"peers": peers, "total": len(peers), "self": _self})
 
         app.router.add_get('/peers', peers_handler)
 
