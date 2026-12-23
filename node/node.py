@@ -11359,6 +11359,8 @@ class PoSWConsensus:
         self._heal_attempts = 0
         self._heal_cooldown: Dict[str, float] = {}
         self._heal_announced = False
+        self._seal_priority_until = 0.0
+        self._seal_winner_id = None
 
         self._global_avg_size: float = 5.0
 
@@ -12397,12 +12399,20 @@ class PoSWConsensus:
             self._heal_cooldown = {}
             self._heal_announced = False
 
+    def _seal_priority_on(self, winner_miner_id=None, secs=120.0):
+        self._seal_priority_until = time.monotonic() + secs
+        if winner_miner_id:
+            self._seal_winner_id = str(winner_miner_id)
+
+    def _seal_priority_active(self):
+        return time.monotonic() < float(getattr(self, "_seal_priority_until", 0.0) or 0.0)
+
     def _heal_active(self, block_id, elapsed=None):
         self._heal_reset_if_moved(block_id)
         stuck_s = time.monotonic() - self._heal_since if self._heal_since else 0.0
         active = (self._heal_failures >= 1
-                  or stuck_s > BLOCK_TIME + 2 * SLOT_TIMEOUT
-                  or (elapsed is not None and elapsed > BLOCK_TIME + 2 * SLOT_TIMEOUT))
+                  or stuck_s > BLOCK_TIME + SLOT_TIMEOUT
+                  or (elapsed is not None and elapsed > BLOCK_TIME + SLOT_TIMEOUT))
         if active and not self._heal_announced:
             self._heal_announced = True
             logger.warning(
@@ -12506,8 +12516,8 @@ class PoSWConsensus:
                     self._heal_prune_pending()
                     _ps = getattr(self, "_produce_stage", None)
                     _ps_at = float(getattr(self, "_produce_stage_at", 0.0) or 0.0)
-                    if _ps and _ps_at and time.monotonic() - _ps_at > 180.0:
-                        logger.warning(f"[FLOOD-VERIFY] produce stage={_ps} for {time.monotonic() - _ps_at:.0f}s at height {block_id} (attempt bound 420s will recover)")
+                    if _ps and _ps_at and time.monotonic() - _ps_at > 90.0:
+                        logger.warning(f"[FLOOD46] produce stage={_ps} for {time.monotonic() - _ps_at:.0f}s at height {block_id} (bounded attempt will redraw)")
             except Exception as _hw_e:
                 logger.warning(f"[AUTO-HEAL] watchdog error ({_hw_e})")
 
@@ -12944,7 +12954,7 @@ class PoSWConsensus:
         # sequential-fallback path end here).
         logger.info(f"[R35] pre-warm done: {len(_keys)} key(s) took {time.monotonic() - _r35_t0:.1f}s")
 
-    def _prewarm_background(self, keys):
+    def _prewarm_background(self, keys, urgent=False):
         """R37 (F1): start _prewarm_mazes as a background task.
         The import path (import_blocks, receive_block) uses this
         and never awaits the pre-warm: awaiting it parked the
@@ -12959,6 +12969,19 @@ class PoSWConsensus:
         # batches and drop excess instead of flooding the pool and
         # evicting the cache the seal path needs.
         _active = [t for t in self._prewarm_tasks if not t.done()]
+        if urgent:
+            for _t in _active:
+                _t.cancel()
+            _task = asyncio.create_task(self._prewarm_mazes(keys))
+            self._prewarm_tasks.add(_task)
+            _task.add_done_callback(self._prewarm_task_done)
+            return _task
+        if self._seal_priority_active():
+            _now = time.monotonic()
+            if _now - float(getattr(self, "_prewarm_drop_log_at", 0.0) or 0.0) > 60.0:
+                self._prewarm_drop_log_at = _now
+                logger.warning(f"[FLOOD46] speculative pre-warm dropped during seal priority ({len(keys or [])} keys; seal keys pre-empt)")
+            return None
         if len(_active) >= 1:  # BALANCE-FAST: 1 speculative batch max; verify on demand
             _now = time.monotonic()
             if _now - float(getattr(self, "_prewarm_drop_log_at", 0.0) or 0.0) > 60.0:
@@ -13771,6 +13794,9 @@ class PoSWConsensus:
         is weakened or skipped on the late path. Returns True when the
         block seals, False when it must be skipped (state moved on,
         verify failed, or a tampered signature)."""
+        self._seal_priority_on(winner_miner_id)
+        self._produce_stage = "self-verify"
+        self._produce_stage_at = time.monotonic()
         unsigned_block = staged["unsigned_block"]
         executed_txs = staged["executed_txs"]
         total_fees = staged["total_fees"]
@@ -13865,7 +13891,8 @@ class PoSWConsensus:
                     tampered = True
                     break
             if tampered:
-                self.node._next_block_time = time.time() + BLOCK_TIME
+                self._heal_note_failure(block_id, winner_miner_id, "altered block")
+                self.node._next_block_time = time.time() + 5.0
                 await _rollback_producer_credit()
                 return False
             block = signed_block
@@ -13874,7 +13901,8 @@ class PoSWConsensus:
             logger.info(f"[PoSW] Received valid signed block from miner {winner_miner_id[:16]}")
         else:
             logger.warning(f"[PoSW] Signed block from {winner_miner_id[:16]} failed validation — skipping block {block_id}")
-            self.node._next_block_time = time.time() + BLOCK_TIME
+            self._heal_note_failure(block_id, winner_miner_id, "signature validation")
+            self.node._next_block_time = time.time() + 5.0
             await _rollback_producer_credit()
             return False
         # run the same consensus verify followers use
@@ -13887,13 +13915,13 @@ class PoSWConsensus:
                 _sv_cold2 = [k for k in _sv_keys2 if k not in self._maze_cache]
                 if _sv_cold2:
                     logger.info(f"[SEAL-STALL-2] block {block_id}: awaiting pre-warm {len(_sv_cold2)} cold key(s) sizes={sorted(int(k[1]) for k in _sv_cold2)}")
-                    await self._prewarm_mazes(_sv_keys2, timeout=90)
+                    await self._prewarm_mazes(_sv_keys2, timeout=(45 if (getattr(self, "_heal_announced", False) and self._heal_height == block_id) else 60))
             except Exception as _sv_pw2_e:
                 logger.warning(f"[SEAL-STALL-2] pre-warm await failed block {block_id}: {_sv_pw2_e} - verifying anyway")
             # Cap 600s (was unbounded originally; 150s aborted seals
             # whose only fault was cold giant-maze generation, and the
             # redraw retry re-paid it forever). Verify itself unchanged.
-            if not await asyncio.wait_for(self.node.verify_block_proof(block), timeout=600):
+            if not await asyncio.wait_for(self.node.verify_block_proof(block), timeout=240):
                 logger.warning(
                     f"[SEAL-SELF-VERIFY-1] block {block_id} failed verify_block_proof — "
                     f"not sealing (followers would reject)"
@@ -13941,7 +13969,8 @@ class PoSWConsensus:
                     )
                     await self.node.db.rollback()
                     await _rollback_producer_credit()
-                    self.node._next_block_time = time.time() + BLOCK_TIME
+                    self._heal_note_failure(block_id, None, "stage2 state root moved")
+                    self.node._next_block_time = time.time() + 5.0
                     return False
                 # Refresh the staged values from the re-stage. The rollback
                 # closure above reads these, so it must see Stage 2 values.
@@ -14098,7 +14127,8 @@ class PoSWConsensus:
                     logger.error(f"[SEAL-CREDIT-ATOMIC-1] block {block_id} seal failed: {type(_seal_e).__name__}: {_seal_e} — rolling back producer credit (sibling race?)")
                     await self.node.db.rollback()
                     await _rollback_producer_credit()
-                    self.node._next_block_time = time.time() + BLOCK_TIME
+                    self._heal_note_failure(block_id, None, "seal credit atomic")
+                    self.node._next_block_time = time.time() + 5.0
                     return False
         except Exception as _stage2_e:
             # An unhandled re-stage / post-signing failure. The Stage 2
@@ -14107,7 +14137,8 @@ class PoSWConsensus:
             # already handled their own rollback.)
             logger.error(f"[TX-LOCK-RELEASE-1] block {block_id} Stage 2 failed: {type(_stage2_e).__name__}: {_stage2_e} — skipping block")
             await _rollback_producer_credit()
-            self.node._next_block_time = time.time() + BLOCK_TIME
+            self._heal_note_failure(block_id, None, "stage2 failed")
+            self.node._next_block_time = time.time() + 5.0
             return False
 
         try:
@@ -14635,13 +14666,13 @@ class PoSWConsensus:
             if _heal_on and candidate_rows:
                 self._heal_attempts += 1
                 candidate_rows = self._heal_filter_candidates(block_id, candidate_rows)
-                if self._heal_attempts > 12:
+                if self._heal_attempts > 24:
                     # Bounded recovery: brief backoff, cooldowns
                     # expire on their own, giant exclusion stays
                     # while this height is stuck.
-                    logger.warning(f"[AUTO-HEAL] block {block_id}: {self._heal_attempts} heal attempts, backing off 30s")
+                    logger.warning(f"[AUTO-HEAL] block {block_id}: {self._heal_attempts} heal attempts, backing off 10s")
                     self._heal_attempts = 0
-                    self.node._next_block_time = time.time() + 30.0
+                    self.node._next_block_time = time.time() + 10.0
                     return False
             if candidate_rows:
                 total_size = sum(int(r["size"]) for r in candidate_rows)
@@ -14693,7 +14724,7 @@ class PoSWConsensus:
                 # mazes at/below 5x5x5, or none). No block seals — the
                 # round is missed and the chain waits for a miner.
                 logger.info(f"[MISSED] No eligible lottery candidate for block {block_id} — skipping round, chain waits for a miner")
-                self.node._next_block_time = time.time() + BLOCK_TIME
+                self.node._next_block_time = time.time() + 10.0
                 return False
             prev_ts = now
             if latest is not None:
@@ -14841,7 +14872,8 @@ class PoSWConsensus:
             _prev_att = await self.maze_attestation_repo.get(winner)
             if _prev_att and int(_prev_att.get("last_block", -1)) >= block_id:
                 logger.warning(f"[SEAL-SELF-VERIFY-1] block {block_id} local attestation for {str(winner)[:16]} already at {int(_prev_att.get('last_block', -1))} (>= id) — peers reject (ATTEST-CAP-STRICT), skipping")
-                self.node._next_block_time = time.time() + BLOCK_TIME
+                self.node._next_block_time = time.time() + 5.0
+                self._heal_note_failure(block_id, winner_miner_id, "attestation cap")
                 return False
             # R29: seal-path consistency -- re-resolve EVERY candidate's
             # size from the live row at seal time and rebuild the draw
@@ -14905,7 +14937,17 @@ class PoSWConsensus:
                 _ss4_defer = set()
                 for _ss4_k, _ss4_u in _ss4_last.items():
                     _ss4_sz = _valid_maze_size(_ss4_u.get("new_size"))
-                    if _ss4_sz is not None and _ss4_sz > 30 and _ss4_k not in _ss4_keep and str(_ss4_u.get("miner_id") or "") not in _ss4_keep:
+                    if _ss4_sz is None or _ss4_sz <= 30:
+                        continue
+                    if _ss4_k in (str(winner or ""), str(winner_miner_id or "")) or str(_ss4_u.get("miner_id") or "") == str(winner_miner_id or ""):
+                        continue
+                    _ss4_key = (_ss4_u.get("seed"), _ss4_sz, _ss4_u.get("new_density"), _ss4_u.get("turbulenceppm", 0))
+                    _ss4_cold = True
+                    try:
+                        _ss4_cold = (_ss4_key[0], int(_ss4_key[1]), int(_ss4_key[2]), int(_ss4_key[3])) not in self._maze_cache
+                    except Exception:
+                        _ss4_cold = True
+                    if _ss4_k not in _ss4_keep or _ss4_cold:
                         _ss4_defer.add(_ss4_k)
                 if _ss4_defer:
                     _ss4_before = len(_r70_pend_snap)
@@ -15066,7 +15108,8 @@ class PoSWConsensus:
             logger.info(f"[IDEA5-ATTEST] {str(winner)[:16]} size={maze_attestation['size']} prior={'none' if not _prev_att else _prev_att.get('last_block')}")
             if int(maze_attestation["size"]) < MIN_MAZE_SIZE:
                 logger.warning(f"[SEAL-SELF-VERIFY-1] block {block_id} sealed attestation size {maze_attestation['size']} < {MIN_MAZE_SIZE} — peers would reject, skipping")
-                self.node._next_block_time = time.time() + BLOCK_TIME
+                self.node._next_block_time = time.time() + 5.0
+                self._heal_note_failure(block_id, winner_miner_id, "attestation size")
                 return False
 
             # R28: no cap, so no work-proof/clamp. attestation_proof stays empty.
@@ -15176,6 +15219,14 @@ class PoSWConsensus:
                                                 _r51_rec = dict(_r51_r)
                                     except Exception:
                                         _r51_rec = None
+                                if isinstance(_r51_rec, dict) and _r51_sz > 30:
+                                    try:
+                                        _r51_key = (_r51_rec.get("seed"), int(_r51_rec.get("new_size")), int(_r51_rec.get("new_density")), int(_r51_rec.get("turbulenceppm", 0)))
+                                    except Exception:
+                                        _r51_key = None
+                                    if _r51_key is None or _r51_key not in self._maze_cache:
+                                        logger.warning(f"[FLOOD46] block {block_id}: candidate {_r51_mid[:16]} cold giant size {_r51_sz} proof deferred (seal priority)")
+                                        _r51_rec = None
                                 if isinstance(_r51_rec, dict):
                                     _att_proof.append(dict(_r51_rec))
                                     logger.info(
@@ -15225,7 +15276,8 @@ class PoSWConsensus:
                 logger.warning(
                     f"[R50-SEAL-GUARD-1] block {block_id} foreign winner {winner_miner_id[:16]} size {maze_attestation.get('size')} has no catch proof on this node -- deferring seal"
                 )
-                self.node._next_block_time = time.time() + BLOCK_TIME
+                self._heal_note_failure(block_id, winner_miner_id, "foreign winner no catch proof")
+                self.node._next_block_time = time.time() + 5.0
                 return False
 
             # FIX 2 (growth without a catch proof): every block must carry
@@ -15337,7 +15389,8 @@ class PoSWConsensus:
                             f"to size {_ns} has no catch record in maze_proofs — "
                             f"cannot carry the proof; seal skipped"
                         )
-                        self.node._next_block_time = time.time() + BLOCK_TIME
+                        self._heal_note_failure(block_id, None, "growth proof missing")
+                        self.node._next_block_time = time.time() + 5.0
                         return False
                     for _fk in ("caught_at_nonce", "caught_by_direction",
                                 "parent_seed", "parent_size", "parent_density",
@@ -15361,7 +15414,8 @@ class PoSWConsensus:
             except Exception as _gp_e:
                 # A store read failure must not weaken the check: fail closed.
                 logger.warning(f"[SEAL-GROWTH-PROOF-1] block {block_id} proof lookup failed ({_gp_e}) — skipping seal")
-                self.node._next_block_time = time.time() + BLOCK_TIME
+                self._heal_note_failure(block_id, None, "growth proof lookup")
+                self.node._next_block_time = time.time() + 5.0
                 return False
 
             # R71: deterministic pre-sign size check. Resolve the
@@ -15398,7 +15452,8 @@ class PoSWConsensus:
                     return False
             except Exception as _r71_ce:
                 logger.warning(f"[R71-SIZE-CHECK] block {block_id} pre-sign size check failed ({type(_r71_ce).__name__}: {_r71_ce}) -- skipping seal")
-                self.node._next_block_time = time.time() + BLOCK_TIME
+                self._heal_note_failure(block_id, None, "pre-sign size check")
+                self.node._next_block_time = time.time() + 5.0
                 return False
 
             _seal_wallet = ""
@@ -15434,7 +15489,8 @@ class PoSWConsensus:
                         break
                 if _ld_widx is None:
                     logger.warning(f"[PoSW] Lottery winner {str(winner)[:16]} not in passing for block {block_id} - skipping seal")
-                    self.node._next_block_time = time.time() + BLOCK_TIME
+                    self._heal_note_failure(block_id, winner_miner_id, "winner not in passing")
+                    self.node._next_block_time = time.time() + 5.0
                     return False
                 _lottery_draw = {"candidates": _ld_cands, "rank": int(rank), "winner_index": int(_ld_widx), "takeover": bool(int(_ld_widx) != int(rank))}
             # TX-LOCK-RELEASE-1 Stage 1: stage the candidate inside a transaction,
@@ -15518,9 +15574,10 @@ class PoSWConsensus:
                 _sv_cold = [k for k in _sv_keys if k not in self._maze_cache]
                 if _sv_cold:
                     logger.info(f"[SEAL-STALL-2] block {block_id}: pre-warming {len(_sv_cold)}/{len(_sv_keys)} cold maze key(s) during signing wait sizes={sorted(int(k[1]) for k in _sv_cold)}")
-                    self._prewarm_background(_sv_keys)
+                    self._prewarm_background(_sv_keys, urgent=True)
             except Exception as _sv_pw_e:
                 logger.warning(f"[SEAL-STALL-2] pre-warm start failed block {block_id}: {_sv_pw_e}")
+            self._seal_priority_on(winner_miner_id)
             self._produce_stage = "signing"
             logger.info(f"[PoSW] Sending produce_block to winning miner {winner_miner_id[:16]}")
             try:
@@ -15593,7 +15650,7 @@ class PoSWConsensus:
                 # on the new socket instead of timing out on a dead
                 # channel (log 2026-12-21: 2 of 3 winners lost this
                 # way). Same 60s total deadline, same future.
-                _ss3_deadline = time.monotonic() + (30 if (getattr(self, "_heal_announced", False) and self._heal_height == block_id) else 60)
+                _ss3_deadline = time.monotonic() + (20 if (getattr(self, "_heal_announced", False) and self._heal_height == block_id) else 60)
                 _ss4_winner_reconnected = False
                 while True:
                     _ss3_left = _ss3_deadline - time.monotonic()
@@ -15621,7 +15678,7 @@ class PoSWConsensus:
                 self.node._late_sign_hold.pop(block_id, None)
                 stripped = {k: v for k, v in signed_block.items() if k not in CONSENSUS_EXCLUDED_FIELDS}
                 block_hash = hashlib.sha256(canonical_json_bytes(stripped)).hexdigest()
-            except asyncio.TimeoutError:
+            except asyncio.TimeoutError as _sign_timeout_e:
                 self.node._block_sign_futures.pop(winner_miner_id, None)
                 self.node._sign_timeout_total += 1
                 # R48-FIX4-TIMEOUT-1: no slash here. The block was
@@ -15655,7 +15712,7 @@ class PoSWConsensus:
                     # may never have reached the miner. No RESP at
                     # all (plain 60 s wait_for timeout) is a
                     # delivery failure, never a refusal.
-                    if isinstance(e, _R50RelayTimeoutError):
+                    if isinstance(_sign_timeout_e, _R50RelayTimeoutError):
                         if self.node._r50_foreign_host_peer(winner_miner_id) is None:
                             _r49_dead_reason = "relay host gone at timeout (request may never have reached the miner)"
                     else:
@@ -16003,7 +16060,7 @@ class PoSWConsensus:
                 self._ghost_step_tasks.pop(mid, None)
 
 
-    async def _shrink_and_ghost_chase(self, block_id: int):
+    async def _shrink_and_ghost_chase(self, block_id: int, max_mazes=None):
         """Shrink and ghost chase OUTSIDE blockexecutionlock.
         Uses run_in_executor for CPU-heavy maze generation so the event
         loop stays free for WS move handlers.
@@ -16028,11 +16085,12 @@ class PoSWConsensus:
             mz for mz in await self.maze_repo.get_eligible(block_id)
             if mz.get("minerid") in self.node.miner_websockets
         ]
-        if len(all_mazes) > _R48_GHOST_TICK_MAX_MAZES:
+        _ghost_cap = _R48_GHOST_TICK_MAX_MAZES if max_mazes is None else max(1, int(max_mazes))
+        if len(all_mazes) > _ghost_cap:
             _r48_start = getattr(self, "_r48_ghost_tick_cursor", 0) % len(all_mazes)
-            _r48_window = all_mazes[_r48_start:_r48_start + _R48_GHOST_TICK_MAX_MAZES]
-            if len(_r48_window) < _R48_GHOST_TICK_MAX_MAZES:
-                _r48_window = _r48_window + all_mazes[:_R48_GHOST_TICK_MAX_MAZES - len(_r48_window)]
+            _r48_window = all_mazes[_r48_start:_r48_start + _ghost_cap]
+            if len(_r48_window) < _ghost_cap:
+                _r48_window = _r48_window + all_mazes[:_ghost_cap - len(_r48_window)]
             self._r48_ghost_tick_cursor = (_r48_start + len(_r48_window)) % len(all_mazes)
             all_mazes = _r48_window
         else:
@@ -16216,11 +16274,12 @@ class PoSWConsensus:
                 # signature still seals via _late_sign_hold at the
                 # top of the next attempt; height is re-read there,
                 # so a seal that landed before cancel cannot double.
+                _attempt_bound = 150.0 if (getattr(self, "_heal_announced", False) and getattr(self, "_heal_height", None) == int(self.node.height)) else 240.0
                 try:
-                    await asyncio.wait_for(self.produce_block(), timeout=420.0)
+                    await asyncio.wait_for(self.produce_block(), timeout=_attempt_bound)
                 except asyncio.TimeoutError:
                     _stage = getattr(self, "_produce_stage", "?")
-                    logger.error(f"[FLOOD-VERIFY] produce_block attempt timed out after 420s at stage={_stage} height={self.node.height} - cancelling attempt, arming auto-heal, redrawing")
+                    logger.error(f"[FLOOD46] produce_block attempt timed out after {_attempt_bound:.0f}s at stage={_stage} height={self.node.height} - cancelling attempt, arming auto-heal, redrawing")
                     try:
                         self._heal_note_failure(int(self.node.height), None, f"produce timeout stage={_stage}")
                         self._cancel_obsolete_prewarm()
@@ -16236,7 +16295,9 @@ class PoSWConsensus:
                 # a second.
                 _r34_pl0 = time.monotonic()
                 try:
-                    await self._shrink_and_ghost_chase(self.node.height)
+                    await self._shrink_and_ghost_chase(
+                        self.node.height,
+                        max_mazes=(4 if (self._seal_priority_active() or (getattr(self, "_heal_announced", False) and getattr(self, "_heal_height", None) == int(self.node.height))) else None))
                 except Exception as e:
                     logger.error(f"[PoSW] Shrink/ghost error: {e}")
                 _r34_pl1 = time.monotonic() - _r34_pl0
@@ -29844,7 +29905,7 @@ class MicroCoreNode:
         try:
             if _gc_cached_fast:
                 pass
-            elif self._gc_reg_waiting > GC_REG_MAX_WAITING:
+            elif self._gc_reg_waiting > (min(GC_REG_MAX_WAITING, 32) if self.consensus._seal_priority_active() else GC_REG_MAX_WAITING):
                 self._gc_stats["reg_shed"] += 1
                 logger.warning(f"[GIVE-CHECK] registration flood shed miner={miner_id[:16]} "
                                f"waiting={self._gc_reg_waiting} cap={GC_REG_MAX_WAITING} "
@@ -30923,7 +30984,7 @@ class MicroCoreNode:
             if not isinstance(wallets, list) or not wallets:
                 await ws.send_json({"type": "balances", "balances": {}, "error": "Missing wallets"})
                 return
-            bals = await self.get_balances(wallets[:200])
+            bals = await self.get_balances(wallets[:(50 if self.consensus._seal_priority_active() else 200)])
             await ws.send_json({"type": "balances", "balances": bals})
 
         elif msg_type == "get_status":
