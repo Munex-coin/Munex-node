@@ -5986,6 +5986,7 @@ class Database:
                     CREATE INDEX IF NOT EXISTS idx_transactions_status ON transactions(status);
 
                     CREATE TABLE IF NOT EXISTS balances (wallet TEXT PRIMARY KEY, bal BIGINT DEFAULT 0, updated_at TIMESTAMP DEFAULT NOW());
+                    CREATE INDEX IF NOT EXISTS idx_balances_rich ON balances(bal DESC, wallet ASC);
                     CREATE TABLE IF NOT EXISTS tokens (address TEXT PRIMARY KEY, name TEXT NOT NULL, symbol TEXT NOT NULL, owner TEXT NOT NULL, total_supply BIGINT NOT NULL, decimals INTEGER DEFAULT 18, created_at TIMESTAMP DEFAULT NOW(), fee_paid BIGINT NOT NULL, mintable BOOLEAN DEFAULT TRUE, burnable BOOLEAN DEFAULT FALSE, mining_type TEXT DEFAULT '', mining_reward BIGINT DEFAULT 0, mining_interval INTEGER DEFAULT 1, mining_difficulty INTEGER DEFAULT 1, stake_threshold BIGINT DEFAULT 0, last_mined_block BIGINT DEFAULT 0, total_mined BIGINT DEFAULT 0, max_mineable_supply BIGINT DEFAULT 1000000000000000);
                     CREATE INDEX IF NOT EXISTS idx_tokens_owner ON tokens(owner);
                     CREATE INDEX IF NOT EXISTS idx_tokens_symbol ON tokens(symbol);
@@ -6245,6 +6246,7 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_transactions_to ON transactions(to_wallet);
                 CREATE INDEX IF NOT EXISTS idx_transactions_status ON transactions(status);
                 CREATE TABLE IF NOT EXISTS balances (wallet TEXT PRIMARY KEY, bal INTEGER DEFAULT 0);
+                CREATE INDEX IF NOT EXISTS idx_balances_rich ON balances(bal DESC, wallet ASC);
                 CREATE TABLE IF NOT EXISTS tokens (address TEXT PRIMARY KEY, name TEXT NOT NULL, symbol TEXT NOT NULL, owner TEXT NOT NULL, total_supply INTEGER NOT NULL, decimals INTEGER DEFAULT 18, created_at REAL NOT NULL, fee_paid INTEGER NOT NULL, mintable INTEGER DEFAULT 1, burnable INTEGER DEFAULT 0, mining_type TEXT DEFAULT '', mining_reward INTEGER DEFAULT 0, mining_interval INTEGER DEFAULT 1, mining_difficulty INTEGER DEFAULT 1, stake_threshold INTEGER DEFAULT 0, last_mined_block INTEGER DEFAULT 0, total_mined INTEGER DEFAULT 0, max_mineable_supply INTEGER DEFAULT 0);
                 CREATE INDEX IF NOT EXISTS idx_tokens_owner ON tokens(owner);
                 CREATE INDEX IF NOT EXISTS idx_tokens_symbol ON tokens(symbol);
@@ -6667,6 +6669,55 @@ class BalanceRepo:
                 out[w] = bal
                 self._cache_put(w, bal)
         return out
+    async def get_rich_list(self, limit=100, offset=0, wallet=None):
+        # RICH-LIST-ALL: bounded page over the balance DB, richest
+        # first. Display-only read; no consensus/state change. The
+        # (bal DESC, wallet ASC) index keeps pages cheap as the
+        # account count grows; limit/offset are clamped by caller.
+        limit = max(1, min(200, int(limit or 100)))
+        offset = max(0, int(offset or 0))
+        if self.db.db_type == "sqlite":
+            total_row = await self.db.fetchrow("SELECT COUNT(*) AS count FROM balances")
+            rows = await self.db.fetch(
+                "SELECT wallet, bal FROM balances ORDER BY bal DESC, wallet ASC LIMIT ? OFFSET ?",
+                limit, offset)
+        else:
+            total_row = await self.db.fetchrow("SELECT COUNT(*) AS count FROM balances")
+            rows = await self.db.fetch(
+                "SELECT wallet, bal FROM balances ORDER BY bal DESC, wallet ASC LIMIT $1 OFFSET $2",
+                limit, offset)
+        total = int(total_row['count'] or 0) if total_row else 0
+        wallets = [{"wallet": str(r['wallet']).lower(), "balance": int(r['bal'] or 0),
+                    "rank": offset + i + 1} for i, r in enumerate(rows)]
+        out = {"wallets": wallets, "total": total, "limit": limit,
+               "offset": offset, "has_more": offset + len(wallets) < total}
+        if wallet:
+            w = str(wallet).lower()
+            if self.db.db_type == "sqlite":
+                row = await self.db.fetchrow(
+                    "SELECT wallet, bal FROM balances WHERE LOWER(wallet) = ?", w)
+                if row:
+                    bal = int(row['bal'] or 0)
+                    ahead = await self.db.fetchrow(
+                        "SELECT COUNT(*) AS count FROM balances WHERE bal > ? OR (bal = ? AND LOWER(wallet) < ?)",
+                        bal, bal, w)
+                    out["entry"] = {"wallet": w, "balance": bal,
+                                    "rank": int(ahead['count'] or 0) + 1 if ahead else None}
+                else:
+                    out["entry"] = {"wallet": w, "balance": 0, "rank": None}
+            else:
+                row = await self.db.fetchrow(
+                    "SELECT wallet, bal FROM balances WHERE LOWER(wallet) = $1", w)
+                if row:
+                    bal = int(row['bal'] or 0)
+                    ahead = await self.db.fetchrow(
+                        "SELECT COUNT(*) AS count FROM balances WHERE bal > $1 OR (bal = $1 AND LOWER(wallet) < $2)",
+                        bal, w)
+                    out["entry"] = {"wallet": w, "balance": bal,
+                                    "rank": int(ahead['count'] or 0) + 1 if ahead else None}
+                else:
+                    out["entry"] = {"wallet": w, "balance": 0, "rank": None}
+        return out
     async def set(self, wallet, amount):
         w = wallet.lower() if isinstance(wallet, str) else wallet
         if self.db.db_type == "sqlite":
@@ -6734,7 +6785,7 @@ class MinerRepo:
                 except Exception: pass
         return rows
     async def get_by_wallet(self, wallet):
-        query = "SELECT * FROM miners WHERE wallet = ?" if self.db.db_type == "sqlite" else "SELECT * FROM miners WHERE wallet = $1"
+        query = "SELECT * FROM miners WHERE LOWER(wallet) = LOWER(?)" if self.db.db_type == "sqlite" else "SELECT * FROM miners WHERE LOWER(wallet) = LOWER($1)"
         rows = await self.db.fetch(query, wallet)
         for row in rows:
             if row.get('private_key_encrypted'):
@@ -24085,6 +24136,9 @@ class MicroCoreNode:
     async def get_balances(self, wallets) -> dict:
         return await self.balance_repo.get_many_cached(wallets)
 
+    async def get_rich_list(self, limit=100, offset=0, wallet=None) -> dict:
+        return await self.balance_repo.get_rich_list(limit, offset, wallet)
+
     async def get_token_balance(self, token: str, wallet: str) -> int:
         return await self.token_balance_repo.get(token, wallet)
 
@@ -28414,7 +28468,7 @@ class MicroCoreNode:
                                 _rl_key = client_ip
                                 if session and session.get("authenticated") and session.get("miner_id"):
                                     _rl_key = "miner:" + str(session["miner_id"])
-                                _cheap = msg_type in ("get_balance", "get_balances", "get_status")
+                                _cheap = msg_type in ("get_balance", "get_balances", "get_status", "get_rich_list")
                                 allowed = await (self.cheap_read_limiter if _cheap else self.rate_limiter).is_allowed(_rl_key)
                                 if not allowed:
                                     # POLISH-2: throttled refusal log (once
@@ -30986,6 +31040,21 @@ class MicroCoreNode:
                 return
             bals = await self.get_balances(wallets[:(50 if self.consensus._seal_priority_active() else 200)])
             await ws.send_json({"type": "balances", "balances": bals})
+
+        elif msg_type == "get_rich_list":
+            try:
+                _limit = int(data.get("limit") or 100)
+            except (TypeError, ValueError):
+                _limit = 100
+            try:
+                _offset = int(data.get("offset") or 0)
+            except (TypeError, ValueError):
+                _offset = 0
+            _limit = max(1, min(50 if self.consensus._seal_priority_active() else 200, _limit))
+            _offset = max(0, min(1000000000, _offset))
+            _wallet = data.get("wallet")
+            _rich = await self.get_rich_list(_limit, _offset, _wallet if isinstance(_wallet, str) else None)
+            await ws.send_json({"type": "rich_list", "height": self.height, **_rich})
 
         elif msg_type == "get_status":
             status = {"height": self.height, "peers": self.p2p.get_peer_count() if self.p2p else 0, "miners": len(self.miners), "version": VERSION}
