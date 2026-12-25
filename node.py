@@ -5558,6 +5558,115 @@ def _state_root_case_match(snapshot: dict, sealed_root: str,
         seen.add(r)
         if r == sealed_root:
             return True, label, v
+    # CASE-ROOT-2 (height-2400 stall, 2026-12-25): with several
+    # duplicate-case wallets the producer's sealed form can be a
+    # per-wallet MIX (one pair merged checksummed, another merged
+    # lowercase, another split as-is, a lone checksummed row
+    # lowered) that no uniform regrouping above reaches. Search
+    # each duplicate-case group independently: merged-lowercase /
+    # merged-checksummed / split as-is; lone checksummed rows keep
+    # or lower; winner-reward shift applied on top. Bounded: at
+    # most _CASE2_CAP root computations, only on mismatch; beyond
+    # that, uniform + single/pair deviations from merged-lowercase.
+    # Acceptance is still exact sealed-root equality with identical
+    # per-wallet totals and non-balance keys.
+    _CASE2_CAP = 1024
+    groups = {}
+    for k in snapshot:
+        if k.startswith("bal:"):
+            groups.setdefault(("bal", k[4:].lower()), []).append(k)
+        elif k.startswith("tok:"):
+            _t, _, _w = k[4:].partition(":")
+            groups.setdefault(("tok", _t.lower(), _w.lower()), []).append(k)
+    # Only groups whose casing can differ matter.
+    flex = []
+    for gkey in sorted(groups):
+        keys = groups[gkey]
+        wallet = gkey[-1]
+        if len(keys) < 2 and all(k.split(":")[-1] == wallet for k in keys):
+            continue
+        total = sum(int(snapshot[k] or 0) for k in keys)
+        if gkey[0] == "bal":
+            low_k, chk_k = f"bal:{wallet}", f"bal:{checksum_address(wallet)}"
+        else:
+            low_k = f"tok:{gkey[1]}:{wallet}"
+            chk_k = f"tok:{gkey[1]}:{checksum_address(wallet)}"
+        opts = []
+        for _lab, rows in (("mlow", {low_k: total}),
+                           ("mchk", {chk_k: total}),
+                           ("asis", {k: snapshot[k] for k in keys})):
+            if rows not in [o[1] for o in opts]:
+                opts.append((_lab, rows))
+        flex.append((keys, opts))
+    if not flex:
+        return False, "", snapshot
+
+    def _mix_variant(choices):
+        v = dict(snapshot)
+        for (keys, opts), ci in zip(flex, choices):
+            for k in keys:
+                v.pop(k, None)
+            v.update(opts[ci][1])
+        return v
+
+    def _winner_shift(v):
+        if not (ww and rw > 0 and ww != ww.lower()):
+            return None
+        out = dict(v)
+        chk_k, low_k = f"bal:{ww}", f"bal:{ww.lower()}"
+        low_bal = int(out.get(low_k, 0) or 0)
+        shift = min(rw, low_bal)
+        if shift <= 0:
+            return None
+        out[chk_k] = int(out.get(chk_k, 0) or 0) + shift
+        if low_bal - shift > 0:
+            out[low_k] = low_bal - shift
+        else:
+            out.pop(low_k, None)
+        return out
+
+    import itertools as _it
+    combos = 1
+    for _keys, opts in flex:
+        combos *= len(opts)
+    if combos * 2 <= _CASE2_CAP:
+        choice_iter = _it.product(*[range(len(o)) for _k, o in flex])
+    else:
+        logger.info(
+            f"[CASE-ROOT-2] {len(flex)} casing groups, {combos} mixes "
+            f"exceeds cap {_CASE2_CAP}; trying uniform + single/pair "
+            f"deviations only")
+        def _bounded():
+            base = tuple(0 for _ in flex)  # all merged-lowercase
+            yield base
+            for i in range(len(flex)):
+                for ci in range(1, len(flex[i][1])):
+                    c = list(base); c[i] = ci; yield tuple(c)
+            for i, j in _it.combinations(range(len(flex)), 2):
+                for ci in range(1, len(flex[i][1])):
+                    for cj in range(1, len(flex[j][1])):
+                        c = list(base); c[i] = ci; c[j] = cj
+                        yield tuple(c)
+        choice_iter = _bounded()
+    tried = 0
+    for choices in choice_iter:
+        if tried >= _CASE2_CAP:
+            break
+        v = _mix_variant(choices)
+        for cand, suffix in ((v, ""), (_winner_shift(v), "+winner-chk")):
+            if cand is None or tried >= _CASE2_CAP:
+                continue
+            tried += 1
+            r = _state_root_from_snapshot(cand)
+            if r in seen:
+                continue
+            seen.add(r)
+            if r == sealed_root:
+                label = "case2-mix" + suffix
+                logger.info(
+                    f"[CASE-ROOT-2] sealed root matches per-wallet "
+                    f"casing mix ({tried} candidates tried)")
+                return True, label, cand
     return False, "", snapshot
 
 
@@ -34761,11 +34870,16 @@ class P2PNode:
                 ranges.append((r0, r1)); r0 = bid; r1 = bid
         ranges.append((r0, r1))
         fetched = {}
-        _r66_hist_deadline = time.monotonic() + SNAPSHOT_HISTORY_TIMEOUT
+        _hist_start = time.monotonic()
+        _r66_hist_deadline = _hist_start + SNAPSHOT_HISTORY_TIMEOUT
         for (s, e) in ranges:
             cur = s
             while cur <= e:
-                chunk_end = min(e, cur + 49)
+                # SNAP-HIST-RETRY-2: 25-block chunks (was 50) — a
+                # busy seed (49 miners) serving 50 full blocks can
+                # exceed the chunk deadline; smaller chunks answer
+                # faster and lose less work on a drop.
+                chunk_end = min(e, cur + 24)
                 loop = asyncio.get_running_loop()
                 fut = loop.create_future()
                 self._pending_snapshot_history[peer.address] = (cur, chunk_end, fut)
@@ -34781,8 +34895,18 @@ class P2PNode:
                     # resend the chunk request on the CURRENT
                     # connection for this address whenever it changes.
                     # Verification below is unchanged.
-                    _sent_peer = peer
-                    await self._send_message(peer, MSG_GET_BLOCKS, payload)
+                    # Start each chunk on the CURRENT connection
+                    # for this address, not the possibly-dead peer
+                    # object the snapshot arrived on.
+                    _sent_peer = self.peers.get(peer.address) or peer
+                    await self._send_message(_sent_peer, MSG_GET_BLOCKS, payload)
+                    # Each chunk gets its own request window within
+                    # the overall start+150s cap, so later chunks
+                    # are not starved by time earlier chunks used.
+                    _r66_hist_deadline = min(
+                        _hist_start + 150.0,
+                        max(_r66_hist_deadline,
+                            time.monotonic() + SNAPSHOT_REQUEST_TIMEOUT))
                     _chunk_deadline = time.monotonic() + max(
                         1.0, min(SNAPSHOT_REQUEST_TIMEOUT,
                                  _r66_hist_deadline - time.monotonic()))
@@ -34800,6 +34924,23 @@ class P2PNode:
                                 f"[Sync] Snapshot history fetch [{cur},{chunk_end}] "
                                 f"resending to reconnected peer {peer.address}")
                             await self._send_message(_cur_peer, MSG_GET_BLOCKS, payload)
+                            # SNAP-HIST-RETRY-2: the resend is a NEW
+                            # request on a live connection — restart
+                            # its chunk deadline from now (live
+                            # 2026-12-25 height-2400: resend at ~18s
+                            # still died at the original 30s deadline,
+                            # giving the busy seed ~12s to serve 50
+                            # blocks). Overall history budget extends
+                            # with it, capped at start+150s (inside
+                            # the 240s snapshot attempt cap).
+                            _now = time.monotonic()
+                            _r66_hist_deadline = min(
+                                _hist_start + 150.0,
+                                max(_r66_hist_deadline,
+                                    _now + SNAPSHOT_REQUEST_TIMEOUT))
+                            _chunk_deadline = min(
+                                _r66_hist_deadline,
+                                _now + SNAPSHOT_REQUEST_TIMEOUT)
                 except Exception as ex:
                     logger.warning(f"[Sync] Snapshot history fetch [{cur},{chunk_end}] from {peer.address} failed: {ex}")
                     return None
