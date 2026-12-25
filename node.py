@@ -5448,6 +5448,119 @@ def _state_root_from_snapshot(snapshot: dict) -> str:
     return _t._compute_root()[0]
 
 
+def _bal_case_transform(snapshot: dict, mode: str) -> dict:
+    """Copy of snapshot with bal:/tok: wallet-casing rows regrouped.
+
+    mode="dup": merge only wallets that have BOTH a checksummed and a
+    lowercase row (into lowercase); a lone checksummed row is kept
+    verbatim. mode="all": merge every bal:/tok: wallet to lowercase.
+    Per-wallet totals and every non-balance key are unchanged — this
+    only changes the casing split the root commits to."""
+    out = dict(snapshot)
+    groups = {}
+    for k in list(out.keys()):
+        if k.startswith("bal:"):
+            w = k[4:]
+            groups.setdefault(("bal", w.lower()), []).append(k)
+        elif k.startswith("tok:"):
+            rest = k[4:]
+            t, _, w = rest.partition(":")
+            groups.setdefault(("tok", t.lower(), w.lower()), []).append(k)
+    for gkey, keys in groups.items():
+        if len(keys) < 2 and mode == "dup":
+            continue
+        total = sum(int(out.pop(k) or 0) for k in keys)
+        if gkey[0] == "bal":
+            out[f"bal:{gkey[1]}"] = total
+        else:
+            out[f"tok:{gkey[1]}:{gkey[2]}"] = total
+    return out
+
+
+def _state_root_case_match(snapshot: dict, sealed_root: str,
+                           winner_wallet: str = "", reward: int = 0):
+    """Does sealed_root commit to this snapshot's state, allowing for
+    wallet-casing split differences in bal:/tok: rows?
+
+    Why this exists (fresh-sync block-5 stall, 2026-12-25): the
+    producer seals the root over its LOCAL DB rows plus the reward
+    credited under the winner wallet's case verbatim, while its DB
+    credit lands on the lowercase row (BalanceRepo lowercases). A
+    sequential importer instead freezes a checksummed row at the
+    first reward (R66). Which casing rows exist therefore depends on
+    each node's local history (produced vs imported vs snapshot-
+    joined), NOT on block data alone — live block 5 sealed
+    bal:B2fa.. merged lowercase 4 MCX + bal:C94a.. checksummed 1 MCX,
+    while a fresh importer computed B2fa checksummed 1 + lowercase 3
+    + C94a checksummed 1, and sync wedged at height 5 forever.
+
+    The economic state is identical either way: same per-wallet
+    totals, same every-other key. So on an as-is root mismatch we
+    also try the casing regroupings a producer's DB could have held
+    (merge duplicate-case rows; merge all to lowercase; winner
+    reward shifted onto the checksummed row as the producer's
+    verbatim credit does, combined with each regrouping). A root
+    committing to different totals or different non-balance state
+    still fails every variant. Producer sealing is unchanged, so
+    existing sealed roots stay exactly as they are.
+
+    Returns (matched, label, variant_snapshot). variant_snapshot is
+    the snapshot form whose root equals sealed_root (for seal-time
+    snapshot caching), or the input snapshot when nothing matched.
+    Fast path: as-is match returns immediately, no variant work."""
+    if not sealed_root:
+        return False, "", snapshot
+    if _state_root_from_snapshot(snapshot) == sealed_root:
+        return True, "as-is", snapshot
+    bases = [("merge-dup", _bal_case_transform(snapshot, "dup")),
+             ("merge-all", _bal_case_transform(snapshot, "all"))]
+    variants = list(bases)
+    ww = str(winner_wallet or "")
+    rw = int(reward or 0)
+    if ww and rw > 0:
+        for label, base in bases + [("as-is", snapshot)]:
+            v = dict(base)
+            if ww != ww.lower():
+                # Producer form: reward credited on the checksummed
+                # row verbatim; importer credited lowercase (or froze
+                # the checksummed row at the first reward). Shift this
+                # block's reward from lowercase to checksummed.
+                chk_k = f"bal:{ww}"
+                low_k = f"bal:{ww.lower()}"
+                low_bal = int(v.get(low_k, 0) or 0)
+                shift = min(rw, low_bal)
+                if shift > 0:
+                    v[chk_k] = int(v.get(chk_k, 0) or 0) + shift
+                    if low_bal - shift > 0:
+                        v[low_k] = low_bal - shift
+                    else:
+                        v.pop(low_k, None)
+                    variants.append((f"{label}+winner-chk", v))
+            else:
+                # Winner wallet lowercase: producer may have merged
+                # only this wallet's duplicate rows (its DB held no
+                # checksummed row for it) while other wallets stayed
+                # split. Merge just the winner's rows.
+                chk_keys = [k for k in v
+                            if k.startswith("bal:") and k[4:].lower() == ww.lower()
+                            and k != f"bal:{ww.lower()}"]
+                if chk_keys:
+                    total = int(v.get(f"bal:{ww.lower()}", 0) or 0)
+                    for k in chk_keys:
+                        total += int(v.pop(k) or 0)
+                    v[f"bal:{ww.lower()}"] = total
+                    variants.append((f"{label}+winner-merge", v))
+    seen = set()
+    for label, v in variants:
+        r = _state_root_from_snapshot(v)
+        if r in seen:
+            continue
+        seen.add(r)
+        if r == sealed_root:
+            return True, label, v
+    return False, "", snapshot
+
+
 async def _state_snapshot_for_block(db, node, block_id: int) -> dict:
     """Full consensus-state snapshot at a given height.
 
@@ -34658,8 +34771,35 @@ class P2PNode:
                 self._pending_snapshot_history[peer.address] = (cur, chunk_end, fut)
                 try:
                     payload = json.dumps({"start": cur, "end": chunk_end}).encode()
+                    # SNAP-HIST-RETRY-1: the peer connection often
+                    # drops right after serving the snapshot (live
+                    # 2026-12-25: disconnect ~0.5s after the snapshot
+                    # request, every attempt), so a one-shot history
+                    # request was sent into a dead connection and the
+                    # fetch timed out 30s later even though the peer
+                    # reconnected within seconds. Wait in slices and
+                    # resend the chunk request on the CURRENT
+                    # connection for this address whenever it changes.
+                    # Verification below is unchanged.
+                    _sent_peer = peer
                     await self._send_message(peer, MSG_GET_BLOCKS, payload)
-                    await asyncio.wait({fut}, timeout=max(1.0, min(SNAPSHOT_REQUEST_TIMEOUT, _r66_hist_deadline - time.monotonic())))
+                    _chunk_deadline = time.monotonic() + max(
+                        1.0, min(SNAPSHOT_REQUEST_TIMEOUT,
+                                 _r66_hist_deadline - time.monotonic()))
+                    while not fut.done():
+                        _remain = _chunk_deadline - time.monotonic()
+                        if _remain <= 0:
+                            break
+                        await asyncio.wait({fut}, timeout=min(2.0, _remain))
+                        if fut.done():
+                            break
+                        _cur_peer = self.peers.get(peer.address)
+                        if _cur_peer is not None and _cur_peer is not _sent_peer:
+                            _sent_peer = _cur_peer
+                            logger.info(
+                                f"[Sync] Snapshot history fetch [{cur},{chunk_end}] "
+                                f"resending to reconnected peer {peer.address}")
+                            await self._send_message(_cur_peer, MSG_GET_BLOCKS, payload)
                 except Exception as ex:
                     logger.warning(f"[Sync] Snapshot history fetch [{cur},{chunk_end}] from {peer.address} failed: {ex}")
                     return None
@@ -39703,9 +39843,13 @@ class MicroCoreNode:
                 return False
             reward = int(block.get("reward", 0) or 0)
             wallet = block.get("reward_wallet") or ""
-            expected = await _state_root_with_credit(
-                self.db, self, int(block["id"]), wallet, reward)
-            return claimed == expected
+            _snap = await _state_snapshot_for_block(self.db, self, int(block["id"]))
+            if wallet and reward > 0:
+                _snap[f"bal:{wallet}"] = int(_snap.get(f"bal:{wallet}", 0) or 0) + reward
+            # CASE-ROOT-1: same casing-regrouping acceptance as import.
+            _ok, _label, _ = _state_root_case_match(
+                _snap, claimed, winner_wallet=str(wallet), reward=reward)
+            return _ok
         except Exception as e:
             logger.warning(f"[REORG-STATEROOT-1] block {block.get('id')} state_root check failed: {e}")
             return False
@@ -40388,6 +40532,14 @@ class MicroCoreNode:
                                 _base_snap.pop(_maze_key, None)
                     if not _guard_skip:
                         _base_root = _state_root_from_snapshot(_base_snap)
+                        # CASE-ROOT-1: casing-regrouping acceptance,
+                        # same as block import.
+                        _bok, _blabel, _ = _state_root_case_match(
+                            _base_snap, str(_fork_block.get('state_root', '')),
+                            winner_wallet=str(_fork_block.get('reward_wallet') or ''),
+                            reward=int(_fork_block.get('reward', 0) or 0))
+                        if _bok:
+                            _base_root = str(_fork_block.get('state_root', ''))
                         if _base_root != str(_fork_block.get('state_root', '')):
                             logger.error(
                                 f"[AUX-GUARD-1] reorg base state mismatch at fork {common_height}: "
@@ -40869,6 +41021,25 @@ class MicroCoreNode:
                 # below is raised unchanged.
                 _post_snap = await _state_snapshot_for_block(self.db, self, int(block['id']))
                 _post_root = _state_root_from_snapshot(_post_snap)
+                # CASE-ROOT-1: sealed roots commit to the producer's
+                # local wallet-casing row split, which a fresh
+                # importer cannot reproduce from block data alone
+                # (live block 5 wedged fresh sync at height 5).
+                # Accept the sealed root when it commits to the same
+                # per-wallet totals + identical non-balance state
+                # under a casing regrouping; different totals/state
+                # still fail below exactly as before.
+                _case_ok, _case_label, _case_snap = _state_root_case_match(
+                    _post_snap, str(block.get('state_root', '')),
+                    winner_wallet=str(block.get('reward_wallet') or ''),
+                    reward=int(block.get('reward', 0) or 0))
+                if _case_ok and _case_label != "as-is":
+                    logger.info(
+                        f"[CASE-ROOT-1] block {block['id']}: sealed root matches "
+                        f"post-apply state under wallet-casing regrouping "
+                        f"({_case_label}); per-wallet totals identical")
+                    _post_snap = _case_snap
+                    _post_root = str(block.get('state_root', ''))
                 if _post_root != block.get('state_root'):
                     try:
                         _svf_e = sorted(getattr(self, 'svf_epoch_roots', {}).keys())
@@ -40892,7 +41063,11 @@ class MicroCoreNode:
                 # Best-effort: a failure here must never fail
                 # the block import (the post-check already passed).
                 try:
-                    _seal_snap = await _state_snapshot_for_block(self.db, self, int(block['id']))
+                    # CASE-ROOT-1: cache the snapshot form that
+                    # actually matched the sealed root (may be a
+                    # casing regrouping of the DB rows), so this node
+                    # can serve a snapshot whose root verifies.
+                    _seal_snap = _post_snap
                     _seal_root = _state_root_from_snapshot(_seal_snap)
                     if _seal_root == str(block.get('state_root', '')):
                         self._sealed_snapshot = {"height": int(block['id']), "tip_hash": str(block.get('hash', '')), "state_root": str(block.get('state_root', '')), "snapshot": copy.deepcopy(_seal_snap)}
