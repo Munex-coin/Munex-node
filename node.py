@@ -5106,7 +5106,7 @@ _TOKEN_TRANSFER_INT_FIELDS = ("value", "nonce")
 # from the op type + canonical bytes — never trusted from a tx
 # field. Deterministic on every node (pure functions of the tx).
 SVF_FEE_BASE = 1000
-SVF_FEE_CREATE = 500000
+SVF_FEE_CREATE = 100000000
 
 def get_token_creation_fee(mempool_size):
     """Flat hardcoded creation fee (v9.3). mempool_size is ignored
