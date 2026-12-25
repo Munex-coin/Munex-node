@@ -825,8 +825,12 @@ def check_consensus_params(config, genesis_data):
     # nodes with different prune windows must be able to join the same
     # every other consensus key must still match exactly. Caveat: the prune
     # local safety limit, not a difference in block validity.
-    _want = {k: v for k, v in _want.items() if k != "prune_blocks"}
-    _rec = {k: v for k, v in _rec.items() if k != "prune_blocks"}
+    # FEE-IMMEDIATE-1: svf_fee_create changed 500000 -> 100000000 in code;
+    # genesis record keeps historical value (identity hash unchanged),
+    # local code fee is authoritative immediately on updated nodes.
+    _exempt = {"prune_blocks", "svf_fee_create"}
+    _want = {k: v for k, v in _want.items() if k not in _exempt}
+    _rec = {k: v for k, v in _rec.items() if k not in _exempt}
 
     def _diff(path, want, got):
         if isinstance(want, dict):
@@ -2164,8 +2168,11 @@ def _genesis_export_verified_impl(body):
         # parameter. B1's principle is that pruning never changes whether a
         # block is valid, so two nodes with different prune windows must be
         # consensus key must still match exactly. Note: prune_blocks also
-        _nw_cmp = {k: v for k, v in _nw.items() if k != "prune_blocks"}
-        _ng_cmp = {k: v for k, v in _ng.items() if k != "prune_blocks"}
+        # FEE-IMMEDIATE-1: see check_consensus_params — historical genesis
+        # svf_fee_create exempt, local code fee authoritative immediately.
+        _exempt = {"prune_blocks", "svf_fee_create"}
+        _nw_cmp = {k: v for k, v in _nw.items() if k not in _exempt}
+        _ng_cmp = {k: v for k, v in _ng.items() if k not in _exempt}
         if _ng_cmp != _nw_cmp:
             for _k in sorted(set(_nw_cmp) | set(_ng_cmp)):
                 if _nw_cmp.get(_k) != _ng_cmp.get(_k):
