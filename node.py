@@ -34870,13 +34870,17 @@ class P2PNode:
         end = H - 1
         if end < start:
             return []
-        missing = []
-        for bid in range(start, end + 1):
-            row = await self.node.block_repo.get_by_id(bid)
-            if row is None:
-                missing.append(bid)
-        if not missing:
-            return []
+        # SNAP-FORK-1 (2026-12-26, live height 8892): fetch the
+        # WHOLE window, not only missing ids. A forked node already
+        # HAS blocks at the fork heights (its own, different
+        # hashes); fetching only missing ids left the local fork
+        # block at H-1 in place, the canonical tip's phash then
+        # "did not match" it, and every snapshot was rejected --
+        # the AUX-GUARD escape hatch ("waits for a snapshot") could
+        # never rescue a forked snapshot-joined node. Verification
+        # is unchanged (hash recompute + phash chain + tip link);
+        # the caller replaces differing local rows.
+        missing = list(range(start, end + 1))
         ranges = []
         r0 = missing[0]; r1 = missing[0]
         for bid in missing[1:]:
@@ -34985,6 +34989,10 @@ class P2PNode:
                         fetched[int(b["id"])] = b
                 cur = chunk_end + 1
         got = [fetched[i] for i in sorted(fetched.keys()) if start <= i <= end]
+        if len(got) != end - start + 1:
+            logger.warning("[Sync] Snapshot history: incomplete window "
+                           f"({len(got)}/{end - start + 1} blocks) — rejecting snapshot")
+            return None
         for b in got:
             try:
                 if b.get("hash") != calculate_block_hash(b):
@@ -35190,7 +35198,7 @@ class P2PNode:
             return f"tip cross-check: snapshot tip {H} is {_qh - H} blocks behind quorum tip {_qh} (stale)"
         return None
 
-    async def _rollback_snapshot_added(self, added):
+    async def _rollback_snapshot_added(self, added, replaced=None):
         # WINLAG-6: deleting the stored history/tip is not enough.
         # While the snapshot was applying, a concurrent _load_state
         # replay can advance in-memory height/last_hash to the
@@ -35202,6 +35210,15 @@ class P2PNode:
         for bid in added:
             try:
                 await self.node.db.execute_dml("DELETE FROM blocks WHERE id = ?" if self.node.db.db_type == "sqlite" else "DELETE FROM blocks WHERE id = $1", bid)
+            except Exception:
+                pass
+        # SNAP-FORK-1: restore local fork rows the snapshot apply
+        # replaced/deleted, so a failed snapshot leaves the node
+        # exactly as it was.
+        for bid, orig in (replaced or {}).items():
+            try:
+                await self.node.db.execute_dml("DELETE FROM blocks WHERE id = ?" if self.node.db.db_type == "sqlite" else "DELETE FROM blocks WHERE id = $1", bid)
+                await self.node.block_repo.create(orig)
             except Exception:
                 pass
         try:
@@ -35227,17 +35244,45 @@ class P2PNode:
             logger.warning("[Sync] Snapshot sync rejected: last-100 history fetch/verify failed")
             return False
         added = []
+        replaced = {}
         try:
-            for b in hist:
-                if await self.node.block_repo.get_by_id(int(b["id"])) is None:
+            # SNAP-FORK-1: a forked node's local blocks at snapshot
+            # heights differ from the canonical history; replace
+            # them (originals kept for rollback), and drop local
+            # blocks above the snapshot tip so _load_state cannot
+            # resurrect the fork height after the state load.
+            _above = await self.node.db.fetch(
+                "SELECT id FROM blocks WHERE id > ?" if self.node.db.db_type == "sqlite"
+                else "SELECT id FROM blocks WHERE id > $1", H)
+            for _r in (_above or []):
+                _bid = int(_r["id"])
+                _orig = await self.node.block_repo.get_by_id(_bid)
+                if _orig is not None:
+                    replaced[_bid] = _orig
+                await self.node.db.execute_dml(
+                    "DELETE FROM blocks WHERE id = ?" if self.node.db.db_type == "sqlite"
+                    else "DELETE FROM blocks WHERE id = $1", _bid)
+            for b in list(hist) + [tip]:
+                _bid = int(b["id"])
+                _existing = await self.node.block_repo.get_by_id(_bid)
+                if _existing is None:
                     await self.node.block_repo.create(b)
-                    added.append(int(b["id"]))
-            if await self.node.block_repo.get_by_id(H) is None:
-                await self.node.block_repo.create(tip)
-                added.append(H)
+                    added.append(_bid)
+                elif str(_existing.get("hash", "")) != str(b.get("hash", "")):
+                    replaced[_bid] = _existing
+                    await self.node.db.execute_dml(
+                        "DELETE FROM blocks WHERE id = ?" if self.node.db.db_type == "sqlite"
+                        else "DELETE FROM blocks WHERE id = $1", _bid)
+                    await self.node.block_repo.create(b)
+                    logger.info(f"[Sync] SNAP-FORK-1: replaced local fork block {_bid} "
+                                f"{str(_existing.get('hash',''))[:12]}... with canonical "
+                                f"{str(b.get('hash',''))[:12]}...")
+            if replaced:
+                logger.info(f"[Sync] SNAP-FORK-1: {len(replaced)} local fork block(s) "
+                            f"replaced/removed for snapshot tip {H}")
         except Exception as e:
             logger.warning(f"[Sync] Snapshot sync rejected: storing history/tip failed: {e}")
-            await self._rollback_snapshot_added(added)
+            await self._rollback_snapshot_added(added, replaced)
             return False
         # R21o: verify_block_proof returns a plain bool; the
         # R20 apply code unpacked it as (ok, reason) and raised
@@ -35263,23 +35308,23 @@ class P2PNode:
             logger.info(f"[Sync] tip verify block {H} took {time.time() - _tv0:.1f}s")
         except asyncio.TimeoutError:
             logger.warning(f"[R66] Snapshot tip verify block {H} timed out after {600 if self.node.consensus._pool_is_disabled() else SNAPSHOT_TIP_VERIFY_TIMEOUT}s - rejecting snapshot, caller falls back to block sync")
-            await self._rollback_snapshot_added(added)
+            await self._rollback_snapshot_added(added, replaced)
             return False
         except asyncio.CancelledError:
             # Attempt deadline cancelled us before state load:
             # remove stored history/tip so a later block sync does
             # not skip stored-but-unapplied blocks forever.
-            await self._rollback_snapshot_added(added)
+            await self._rollback_snapshot_added(added, replaced)
             raise
         if not ok:
             logger.warning(f"[Sync] Snapshot sync rejected: tip block {H} failed verify_block_proof")
-            await self._rollback_snapshot_added(added)
+            await self._rollback_snapshot_added(added, replaced)
             return False
         if not getattr(self.node, "genesis_hash", ""):
             self.node.genesis_hash = genesis_hash
         if not await self._load_state_snapshot(snapshot, H):
             logger.warning("[Sync] Snapshot sync rejected: state load failed")
-            await self._rollback_snapshot_added(added)
+            await self._rollback_snapshot_added(added, replaced)
             return False
         # R32: the served snapshot is the producer's SEAL-TIME snapshot,
         # whose mazeatt row for the tip winner is one block stale
