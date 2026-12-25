@@ -1610,6 +1610,18 @@ SYNC_INTERVAL = 10
 CHECKPOINT_SYNC_THRESHOLD = 500
 SYNC_STUCK_TRIP_COOLDOWN = 300
 SYNC_BATCH_BLOCKS = 50
+# P2P-MAXMSG-1 (2026-12-25): max encrypted P2P frame. Was 4 MB
+# (AUDIT-L3), which live chain outgrew: a 25-block snapshot-history
+# reply at height ~8282 with ~50 miners (maze_updates per block)
+# exceeds 4 MB, so the JOINER disconnected the seed on every
+# history chunk and snapshot sync could never complete; the
+# snapshot payload itself is also approaching the old cap as
+# maze/mazeatt rows accumulate. 64 MB gives >10x headroom over
+# the observed >4 MB history reply while still bounding a single
+# frame's allocation; frames only arrive from established,
+# encrypted, genesis-checked peers, and anything above the cap
+# still disconnects/bans as before.
+P2P_MAX_MESSAGE_BYTES = 64_000_000
 DHT_PORT = int(CONFIG.get('p2p', {}).get('dht_port', 8083))
 DHT_BOOTSTRAP_NODES = [(GENESIS_NODE_HOST, GENESIS_NODE_DHT_PORT)]
 DHT_SHARD_COUNT = 16
@@ -32375,9 +32387,13 @@ class P2PNode:
                 except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
                     break
                 msg_len = struct.unpack(">I", len_data)[0]
-                # AUDIT-L3: 4 MB still dwarfs any legitimate message
-                # (MAX_BLOCK_TXS=1000, MAX_BLOCK_GAS=10M -> blocks < 1 MB).
-                if msg_len > 4_000_000:
+                # P2P-MAXMSG-1: cap is P2P_MAX_MESSAGE_BYTES (64 MB).
+                # The old 4 MB AUDIT-L3 cap assumed blocks < 1 MB,
+                # but a 25-block history reply with ~50 miners'
+                # maze_updates exceeds it live (2026-12-25), and the
+                # joiner killed the seed connection on every chunk.
+                if msg_len > P2P_MAX_MESSAGE_BYTES:
+                    logger.warning(f"[P2P] Oversize frame from {peer.address}: {msg_len} bytes > cap {P2P_MAX_MESSAGE_BYTES}")
                     self._ban_peer(peer.address, "message too large", node_id=peer.node_id)
                     break
                 try:
@@ -32842,8 +32858,8 @@ class P2PNode:
                                     resp = {"height": tip2, "genesis_hash": genesis_hash,
                                             "state_root": root, "snapshot": snapshot, "tip_block": latest2}
                                     payload = json.dumps(resp).encode()
-                                    if len(payload) >= 4000000:
-                                        logger.warning(f"[Sync] Snapshot at height {tip2} is {len(payload)} bytes — over the 4MB P2P limit, refusing to send")
+                                    if len(payload) >= P2P_MAX_MESSAGE_BYTES - 65536:
+                                        logger.warning(f"[Sync] Snapshot at height {tip2} is {len(payload)} bytes — over the P2P limit {P2P_MAX_MESSAGE_BYTES}, refusing to send")
                                         payload = None
                                     else:
                                         self._snapshot_cache = (tip2, str(latest2.get("hash", "")), payload)
