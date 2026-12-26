@@ -1257,6 +1257,11 @@ def _block_limits_ok(tx_list):
         return False, f"malformed transactions: {e}"
 
 BLOCK_CACHE_MAX = 10000
+# STARTUP-FAST-1: full-history proof load froze seed startup
+# (Tables ready -> Loaded 8926 blocks: 32.7s best, 264s under
+# pressure, ports closed throughout). Cache only recent blocks in
+# RAM; older reads/history go to indexed DB queries on demand.
+STARTUP_BLOCK_CACHE = 512
 OFFLINE_DECAY_RATE = 0.25
 GROWTH_DIFFICULTY_EXP = 0.1
 MIN_WALL_DENSITY_PPM = 350000
@@ -36302,8 +36307,9 @@ class MicroCoreNode:
             if hasattr(latest_ts, 'timestamp'):
                 latest_ts = latest_ts.timestamp()
             self._next_block_time = max(self._next_block_time, float(latest_ts) + BLOCK_TIME)
-            load_start = max(0, self.height - BLOCK_CACHE_MAX)
-            all_blocks = await self.block_repo.get_range(load_start, self.height - 1, limit=BLOCK_CACHE_MAX)
+            load_start = max(0, self.height - STARTUP_BLOCK_CACHE)
+            logger.info(f"[Startup] loading last {min(self.height, STARTUP_BLOCK_CACHE)} blocks into cache (height={self.height})")
+            all_blocks = await self.block_repo.get_range(load_start, self.height - 1, limit=STARTUP_BLOCK_CACHE)
             self.blocks = all_blocks
             logger.info(f"[State] Loaded {len(self.blocks)} blocks (from #{load_start}), height={self.height}")
 
@@ -36581,10 +36587,8 @@ class MicroCoreNode:
         # window (the replay rebuilt it in id order; a partial replay
         # leaves height at the last replayed block + 1).
         try:
-            _ls = self.height - BLOCK_CACHE_MAX
-            if _ls < 0:
-                _ls = 0
-            self.blocks = await self.block_repo.get_range(_ls, self.height - 1, limit=BLOCK_CACHE_MAX)
+            _ls = max(0, self.height - STARTUP_BLOCK_CACHE)
+            self.blocks = await self.block_repo.get_range(_ls, self.height - 1, limit=STARTUP_BLOCK_CACHE)
         except Exception:
             pass
         if _ok:
@@ -38899,29 +38903,46 @@ class MicroCoreNode:
         return True
 
     async def _normalize_wallet_case(self):
+        # STARTUP-FAST-1: one aggregate transaction, not per-row
+        # fetch+2 commits (912 duplicates = 1824 commits before
+        # ports open; minutes on a pressured disk/WAL).
         try:
-            if self.db.db_type == "sqlite":
-                rows = await self.db.fetch("SELECT wallet, bal FROM balances WHERE wallet != LOWER(wallet)")
-            else:
-                rows = await self.db.fetch("SELECT wallet, bal FROM balances WHERE wallet != LOWER(wallet)")
-            if not rows:
+            _t0 = time.monotonic()
+            _bal_n = await self.db.fetchval(
+                "SELECT COUNT(*) FROM balances WHERE wallet != LOWER(wallet)")
+            _tok_n = await self.db.fetchval(
+                "SELECT COUNT(*) FROM token_balances WHERE "
+                "token_address != LOWER(token_address) OR wallet != LOWER(wallet)")
+            if not _bal_n and not _tok_n:
+                logger.info("[Startup] wallet-case normalize: nothing to merge")
                 return
-            count = 0
-            for r in rows:
-                low = r['wallet'].lower()
-                if self.db.db_type == "sqlite":
-                    existing = await self.db.fetchrow("SELECT bal FROM balances WHERE wallet = ?", low)
-                    new_bal = (existing['bal'] if existing else 0) + r['bal']
-                    await self.db.execute_dml("INSERT OR REPLACE INTO balances (wallet, bal) VALUES (?,?)", low, new_bal)
-                    await self.db.execute_dml("DELETE FROM balances WHERE wallet = ?", r['wallet'])
-                else:
-                    await self.db.execute_dml("INSERT INTO balances (wallet, bal, updated_at) VALUES ($1,$2,NOW()) ON CONFLICT (wallet) DO UPDATE SET bal = balances.bal + $2, updated_at = NOW()", low, r['bal'])
-                    await self.db.execute_dml("DELETE FROM balances WHERE wallet = $1", r['wallet'])
-                count += 1
-            if count:
-                logger.info(f"[DB] Normalized {count} wallet address entries to lowercase")
+            logger.info(f"[Startup] wallet-case normalize: merging "
+                        f"{_bal_n} balance + {_tok_n} token-balance rows (one transaction)")
+            async with await self.db.transaction():
+                if _bal_n:
+                    await self.db.execute_dml(
+                        "INSERT INTO balances (wallet, bal) "
+                        "SELECT LOWER(wallet), SUM(bal) FROM balances "
+                        "WHERE wallet != LOWER(wallet) GROUP BY LOWER(wallet) "
+                        "ON CONFLICT(wallet) DO UPDATE SET bal = balances.bal + excluded.bal")
+                    await self.db.execute_dml(
+                        "DELETE FROM balances WHERE wallet != LOWER(wallet)")
+                if _tok_n:
+                    await self.db.execute_dml(
+                        "INSERT INTO token_balances (token_address, wallet, balance) "
+                        "SELECT LOWER(token_address), LOWER(wallet), SUM(balance) "
+                        "FROM token_balances WHERE token_address != LOWER(token_address) "
+                        "OR wallet != LOWER(wallet) "
+                        "GROUP BY LOWER(token_address), LOWER(wallet) "
+                        "ON CONFLICT(token_address, wallet) DO UPDATE SET "
+                        "balance = token_balances.balance + excluded.balance")
+                    await self.db.execute_dml(
+                        "DELETE FROM token_balances WHERE "
+                        "token_address != LOWER(token_address) OR wallet != LOWER(wallet)")
+            logger.info(f"[Startup] wallet-case normalize done in "
+                        f"{time.monotonic()-_t0:.2f}s (totals preserved)")
         except Exception as e:
-            logger.debug(f"[DB] Wallet case normalization skipped: {e}")
+            logger.warning(f"[Startup] wallet-case normalization skipped: {e}")
 
     async def get_balance(self, wallet: str) -> int:
         return await self.balance_repo.get_cached(wallet)
@@ -42235,7 +42256,7 @@ class MicroCoreNode:
     async def _mempool_restore(self):
         """F4: repopulate the mempool from mempool_persist after a restart."""
         try:
-            rows = await self.db.fetch("SELECT tx_json FROM mempool_persist")
+            rows = await self.db.fetch("SELECT tx_json FROM mempool_persist LIMIT 1000")
         except Exception as e:
             logger.warning(f"[Mempool] restore query failed: {e}")
             return
@@ -45868,12 +45889,23 @@ class MicroCoreNode:
         elif msg_type == "get_blocks":
             limit, offset = _ws_page_params(data)
             blocks = []
-            total = len(self.blocks)
-            start = max(0, total - offset - limit)
-            end = total - offset
-            for b in self.blocks[start:end]:
-                blocks.append({"height": b['id'], "timestamp": b['ts'], "miners": len(b.get('miners', [])), "reward": b.get('reward',0)//SUBS, "hash": b['hash']})
-            blocks.reverse()
+            total = max(len(self.blocks), int(self.height or 0))
+            if offset + limit <= len(self.blocks):
+                _end = len(self.blocks) - offset
+                _slice = self.blocks[max(0, _end - limit):_end]
+                for b in _slice:
+                    blocks.append({"height": b['id'], "timestamp": b['ts'], "miners": len(b.get('miners', [])), "reward": b.get('reward',0)//SUBS, "hash": b['hash']})
+                blocks.reverse()
+            else:
+                # STARTUP-FAST-1: cache holds only recent blocks;
+                # older pages are a light indexed DB query (no proof).
+                _q = ("SELECT id, ts, miners, hash, reward FROM blocks ORDER BY id DESC LIMIT ? OFFSET ?"
+                      if self.db.db_type == "sqlite" else
+                      "SELECT id, ts, miners, hash, reward FROM blocks ORDER BY id DESC LIMIT $1 OFFSET $2")
+                for r in await self.db.fetch(_q, limit, offset):
+                    _m = r.get('miners') or []
+                    _mn = len(_m) if isinstance(_m, list) else (len([x for x in str(_m).split(',') if x]) if _m else 0)
+                    blocks.append({"height": r['id'], "timestamp": r['ts'], "miners": _mn, "reward": (r.get('reward') or 0)//SUBS, "hash": r['hash']})
             has_more = (total - offset - limit) > 0
             await ws.send_json({"type": "blocks", "data": {"blocks": blocks, "has_more": has_more}})
 
@@ -45881,7 +45913,30 @@ class MicroCoreNode:
             _bucket = data.get("bucket", 100)
             _cache = getattr(self, "_miner_history_cache", None)
             if not _cache or _cache[0] != self.height or _cache[1] != _bucket:
-                _pts = _miner_history_points(self.blocks, _bucket)
+                if self.blocks and int(self.blocks[0].get('id', 0)) == 0:
+                    _pts = _miner_history_points(self.blocks, _bucket)
+                else:
+                    # STARTUP-FAST-1: history from DB in 500-block
+                    # chunks (maze_updates only), yielding between
+                    # chunks; result cached per height/bucket.
+                    _light = []
+                    _tip = int(self.height or 0) - 1
+                    for _lo in range(0, _tip + 1, 500):
+                        _hi = min(_tip, _lo + 499)
+                        if self.db.db_type == "sqlite":
+                            _rows = await self.db.fetch(
+                                "SELECT id, ts, json_extract(proof, '$.maze_updates') AS mu "
+                                "FROM blocks WHERE id >= ? AND id <= ? ORDER BY id", _lo, _hi)
+                        else:
+                            _rows = await self.db.fetch(
+                                "SELECT id, ts, (proof::jsonb -> 'maze_updates')::text AS mu "
+                                "FROM blocks WHERE id >= $1 AND id <= $2 ORDER BY id", _lo, _hi)
+                        for _r in _rows:
+                            try: _mu = json.loads(_r.get('mu') or '[]')
+                            except Exception: _mu = []
+                            _light.append({"id": _r['id'], "ts": _r['ts'], "maze_updates": _mu})
+                        await asyncio.sleep(0)
+                    _pts = _miner_history_points(_light, _bucket)
                 self._miner_history_cache = (self.height, _bucket, _pts)
             else:
                 _pts = _cache[2]
@@ -46056,13 +46111,16 @@ class MicroCoreNode:
         except Exception:
             return 0
 
-    async def _verify_chain_integrity(self, depth: int = 100):
+    async def _verify_chain_integrity(self, depth: int = 32):
         latest = await self.block_repo.get_latest()
         if not latest: return
         end = latest['id']; start = max(0, end - depth)
         blocks = await self.block_repo.get_range(start, end, limit=depth + 1)
         prev_hash = None
-        for b in sorted(blocks, key=lambda x: x['id']):
+        logger.info(f"[Startup] integrity check: last {len(blocks)} blocks")
+        for _bi, b in enumerate(sorted(blocks, key=lambda x: x['id'])):
+            if _bi and _bi % 8 == 0:
+                await asyncio.sleep(0)
             expected = calculate_block_hash({k: v for k, v in b.items() if k not in CONSENSUS_EXCLUDED_FIELDS})
             if b.get('hash') != expected and b.get('id', 0) > 0:
                 # INTEGRITY-1: never brick startup / demand a repair
@@ -46097,7 +46155,7 @@ class MicroCoreNode:
         _probe = StateTrie(self.db)
         _probe._dirty = dict(candidate)
         try:
-            root, _ = _probe._compute_root()
+            root, _ = await asyncio.get_running_loop().run_in_executor(None, _probe._compute_root)
         except Exception:
             return False
         if root != row['state_root']: return False
@@ -46188,10 +46246,16 @@ class MicroCoreNode:
         # root and verifiers accept legacy regroupings, so merging
         # duplicate-case rows at startup (totals preserved) is safe
         # and stops the duplicate set growing.
+        _boot_t0 = time.monotonic()
+        logger.info("[Startup] stage: wallet-case normalize")
         await self._normalize_wallet_case()
+        logger.info(f"[Startup] stage: load state ({time.monotonic()-_boot_t0:.1f}s)")
         await self._load_state()
+        logger.info(f"[Startup] stage: snapshot restore check ({time.monotonic()-_boot_t0:.1f}s)")
         await self._restore_from_latest_snapshot()
+        logger.info(f"[Startup] stage: integrity ({time.monotonic()-_boot_t0:.1f}s)")
         await self._verify_chain_integrity()
+        logger.info(f"[Startup] stage: genesis bind ({time.monotonic()-_boot_t0:.1f}s)")
 
         genesis_data = load_genesis_file()
         if not genesis_data:
@@ -46244,6 +46308,7 @@ class MicroCoreNode:
         self.mempool.attach_db(self.db)
         await self._mempool_restore()
 
+        logger.info(f"[Startup] stage: opening miner WS / API ports ({time.monotonic()-_boot_t0:.1f}s)")
         self._ws_task = asyncio.create_task(self._run_websocket())
         await asyncio.sleep(0.5)
 
