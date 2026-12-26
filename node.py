@@ -4529,6 +4529,30 @@ def _rfloat_opt(data, key):
         raise _BadInt(key)
 
 
+
+def _miner_history_points(blocks, bucket=100):
+    """Active miners per bucket from block maze_updates (unique miner ids
+    that moved in the bucket). Pure; bucket clamped [10,1000]."""
+    try: bucket = max(10, min(int(bucket), 1000))
+    except (TypeError, ValueError): bucket = 100
+    out, cur, ids, last_ts, last_h = [], None, set(), None, None
+    for b in blocks:
+        h = b.get("id")
+        if not isinstance(h, int): continue
+        key = h // bucket
+        if cur is not None and key != cur:
+            out.append({"t": last_ts, "height": last_h, "miners": len(ids)})
+            ids = set()
+        cur = key
+        for u in (b.get("maze_updates") or []):
+            if isinstance(u, dict):
+                mid = str(u.get("miner_id") or "")
+                if mid: ids.add(mid)
+        last_ts, last_h = b.get("ts"), h
+    if cur is not None and last_ts is not None:
+        out.append({"t": last_ts, "height": last_h, "miners": len(ids)})
+    return out
+
 def _ws_page_params(data):
     """Bounded pagination for WS list routes (J5a audit): limit coerced
     to int in [1,500] (default 10), offset clamped >= 0 (default 0).
@@ -10803,6 +10827,45 @@ def dense_to_open_list(maze) -> list:
     size = len(maze)
     return [[x, y, z] for z in range(size) for y in range(size) for x in range(size)
             if not maze[z][y][x]]
+
+def _open_list_from_sparse(sparse) -> list:
+    """Open-cell wire list directly from sparse walls, no dense maze."""
+    size = sparse.size; walls = sparse.walls
+    return [[x, y, z] for z in range(size) for y in range(size)
+            for x in range(size) if (x, y, z) not in walls]
+
+_MAZE_WIRE_CACHE = {}
+async def _maze_open_list_cached(sparse, key):
+    """FREEZE-1: open-list build off event loop, cached per maze identity
+    (seed,size,density,turb), bounded 16. Repeated get_maze_state resends
+    (PC miner every 5s) reuse list instead of reallocating dense+open."""
+    hit = _MAZE_WIRE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    import asyncio as _aio
+    out = await _aio.get_running_loop().run_in_executor(None, _open_list_from_sparse, sparse)
+    if len(_MAZE_WIRE_CACHE) >= 16:
+        _MAZE_WIRE_CACHE.pop(next(iter(_MAZE_WIRE_CACHE)), None)
+    _MAZE_WIRE_CACHE[key] = out
+    return out
+
+async def _send_json_offloop(ws, payload, label="", miner_id=""):
+    """FREEZE-1: JSON serialize off event loop, send with timeout so a
+    slow client / huge maze payload cannot freeze stats/miners/P2P.
+    Logs payload bytes + RSS when large or slow."""
+    import asyncio as _aio, json as _json, time as _time
+    _t0 = _time.monotonic()
+    text = await _aio.get_running_loop().run_in_executor(None, _json.dumps, payload)
+    await _aio.wait_for(ws.send_str(text), timeout=15.0)
+    _dt = _time.monotonic() - _t0
+    if len(text) > 1000000 or _dt > 1.0:
+        try:
+            import resource as _res
+            _rss = _res.getrusage(_res.RUSAGE_SELF).ru_maxrss
+        except Exception:
+            _rss = -1
+        logger.warning(f"[FREEZE-1] {label} miner={str(miner_id)[:16]} bytes={len(text)} dt={_dt:.2f}s rss_raw={_rss}")
+
 
 class Maze3DGenerator:
     @staticmethod
@@ -44826,7 +44889,7 @@ class MicroCoreNode:
             sparse_maze = await self.consensus._ensure_maze_cached(
                 row["seed"], row["size"], int(row["walldensityppm"]), int(row["turbulenceppm"]), urgent=True
             )
-            maze = sparse_to_dense(sparse_maze)
+            _open = await _maze_open_list_cached(sparse_maze, (row["seed"], row["size"], int(row["walldensityppm"]), int(row["turbulenceppm"])))
             # NO-PATH-1: sealed walls not baked into wire maze (cosmetic;
             # process_move enforces static maze only).
             start = (row["posx"], row["posy"], row["posz"])
@@ -44834,9 +44897,9 @@ class MicroCoreNode:
             maze_id = row.get("maze_id") or miner_id
             ghost = self.consensus._ghost_tuple(row)
             sealed = self.consensus._sealed_walls.get(maze_id)
-            await ws.send_json({
+            await _send_json_offloop(ws, {
                 "type": "maze_init",
-                "maze": {"open": dense_to_open_list(maze), "size": row["size"]},
+                "maze": {"open": _open, "size": row["size"]},
                 "size": row["size"],
                 "start": list(start),
                 "goal": list(goal),
@@ -44855,7 +44918,7 @@ class MicroCoreNode:
                 "sealed_walls": [list(w) for w in sealed] if sealed else [],
                 "growthcount": int(row["growthcount"]),
                 "movenonce": int(row["movenonce"]),
-            })
+            }, "maze_init", miner_id)
             self._miner_maze_sent.add(miner_id)
             # R50-LOTTERY-1: gossip the new registration to peers
             # so every node's lottery can see this miner before it
@@ -45219,7 +45282,7 @@ class MicroCoreNode:
                                         sparse_maze = await self.consensus._ensure_maze_cached(
                                             row["seed"], row["size"],
                                             int(row["walldensityppm"]), int(row["turbulenceppm"]), urgent=True)
-                                        ack["maze"] = sparse_to_dense(sparse_maze)
+                                        ack["maze"] = {"open": await _maze_open_list_cached(sparse_maze, (row["seed"], row["size"], int(row["walldensityppm"]), int(row["turbulenceppm"]))), "size": row["size"]}
                                         # R63: root/seed/density/turb so the
                                         # miner can generate this grown maze locally.
                                         ack["maze_root"] = row["mazeroot"]
@@ -45235,7 +45298,7 @@ class MicroCoreNode:
                                     logger.error(f"[WS] maze growth send error for {miner_id}: {e}", exc_info=True)
                             if not ws.closed:
                                 try:
-                                    await ws.send_json(ack)
+                                    await _send_json_offloop(ws, ack, "maze_move_ack", miner_id)
                                 except Exception:
                                     return
                         if (success or state.get("type") == "wall_hit") and getattr(self, 'p2p', None):
@@ -45411,7 +45474,6 @@ class MicroCoreNode:
                                 msparse = await self.consensus._ensure_maze_cached(
                                     row["seed"], gsize, int(row["walldensityppm"]),
                                     int(row["turbulenceppm"]), urgent=True)
-                                mdense = sparse_to_dense(msparse)
                                 if gpos:
                                     if maze_id in self.consensus._oscillating_mazes:
                                         if maze_id not in self.consensus._ghost_cycle:
@@ -45472,13 +45534,12 @@ class MicroCoreNode:
                                 sp = await self.consensus._ensure_maze_cached(
                                     row_data["seed"], sz, int(row_data["walldensityppm"]),
                                     int(row_data["turbulenceppm"]), urgent=True)
-                                maze_arr = sparse_to_dense(sp)
                                 # NO-PATH-1: no sealed walls in wire maze.
-                                reply["maze"] = maze_arr
+                                reply["maze"] = {"open": await _maze_open_list_cached(sp, (row_data["seed"], sz, int(row_data["walldensityppm"]), int(row_data["turbulenceppm"]))), "size": sz}
                         except Exception:
                             pass
                         if not ws.closed:
-                            await ws.send_json(reply)
+                            await _send_json_offloop(ws, reply, "wall_hit_solved", miner_id)
                     except Exception as e:
                         logger.error(f"[WS] wall_hit_solve task error: {e}", exc_info=True)
                         if not ws.closed:
@@ -45600,7 +45661,7 @@ class MicroCoreNode:
                             _fresh_row["seed"], size, int(_fresh_row["walldensityppm"]), int(_fresh_row["turbulenceppm"]), urgent=True
                         )
                     row = _fresh_row
-                maze_array = sparse_to_dense(sparse_maze)
+                maze_array = sparse_maze
                 sx, sy, sz = row["posx"], row["posy"], row["posz"]
                 gx, gy, gz = row["goalx"], row["goaly"], row["goalz"]
                 # NO-PATH-1: no sealed walls in wire maze; nearest-open
@@ -45624,12 +45685,12 @@ class MicroCoreNode:
                     # R63: seed so the miner can generate the grown
                     # maze locally (verified vs mazeroot).
                     "seed_hex": row["seed"],
-                    "maze": {"open": dense_to_open_list(maze_array), "size": size},
+                    "maze": {"open": await _maze_open_list_cached(sparse_maze, (row["seed"], size, int(row["walldensityppm"]), int(row["turbulenceppm"]))), "size": size},
                     "ghost": list(self.consensus._ghost_tuple(row) or (0, 0, 0)),
                 }
             if not ws.closed:
                 try:
-                    await ws.send_json({"type": "maze_state", "state": state})
+                    await _send_json_offloop(ws, {"type": "maze_state", "state": state}, "maze_state", miner_id)
                 except Exception:
                     return
 
@@ -45802,6 +45863,18 @@ class MicroCoreNode:
             blocks.reverse()
             has_more = (total - offset - limit) > 0
             await ws.send_json({"type": "blocks", "data": {"blocks": blocks, "has_more": has_more}})
+
+        elif msg_type == "get_miner_history":
+            _bucket = data.get("bucket", 100)
+            _cache = getattr(self, "_miner_history_cache", None)
+            if not _cache or _cache[0] != self.height or _cache[1] != _bucket:
+                _pts = _miner_history_points(self.blocks, _bucket)
+                self._miner_history_cache = (self.height, _bucket, _pts)
+            else:
+                _pts = _cache[2]
+            await ws.send_json({"type": "miner_history",
+                                "data": {"points": _pts, "bucket": _bucket,
+                                         "definition": "unique miners in block maze_updates per bucket"}})
 
         elif msg_type == "get_transactions":
             limit, offset = _ws_page_params(data)
