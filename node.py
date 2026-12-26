@@ -8189,6 +8189,16 @@ class MemoryChallengeManager:
             counter += 1
         return h.digest()
 
+    def verify_seed_commitment(self, seed_b64: str, commitment_b64: str, mem_size: int) -> bool:
+        try:
+            commitment = base64.b64decode(commitment_b64)
+            seed_bytes = base64.b64decode(seed_b64)
+        except Exception:
+            return False
+        if len(commitment) != 32:
+            return False
+        return hmac.compare_digest(commitment, self._fill_and_hash(seed_bytes, mem_size))
+
     def verify_commitment(self, miner_id: str, seed_b64: str, commitment_b64: str) -> bool:
         if miner_id not in self._pending_challenges:
             return False
@@ -45356,7 +45366,15 @@ class MicroCoreNode:
                             await ws.send_json({"type": "registration_failed", "error": f"miner_id already connected from another device - use --miner-id {miner_id.rsplit('_', 1)[0] if miner_id.rsplit('_', 1)[-1].isdigit() else miner_id}_2 for a second miner on this wallet"})
                             return
                     challenge = self.memory_mgr.generate_challenge(miner_id)
+                    # AUTH-RACE-1: bind challenge to THIS session. Pending
+                    # map is keyed miner_id only; a duplicate/reconnect
+                    # register overwrote it and first response deleted
+                    # entry, failing second valid response.
+                    session["challenge_seed"] = challenge.get("seed")
+                    session["challenge_size"] = challenge.get("memory_size")
+                    session["challenge_at"] = time.time()
                     session["challenge_sent"] = True
+                    session["authenticated"] = False
                     session["miner_id"] = miner_id
                     # R24: the maze id is a maze pubkey, never a
                     # PC_ id. Prefer the maze key the miner sent.
@@ -45388,7 +45406,14 @@ class MicroCoreNode:
             seed = data.get("seed")
             commitment = data.get("commitment")
             loop = asyncio.get_event_loop()
-            ok = await loop.run_in_executor(None, self.memory_mgr.verify_commitment, miner_id, seed, commitment)
+            # AUTH-RACE-1: verify against session-bound seed, not global
+            # miner_id pending entry another session may have replaced.
+            _bound = session.get("challenge_seed")
+            if _bound and seed == _bound and time.time() - float(session.get("challenge_at") or 0) <= 120:
+                ok = await loop.run_in_executor(None, self.memory_mgr.verify_seed_commitment, seed, commitment, int(session.get("challenge_size") or 8*1024*1024))
+            else:
+                ok = await loop.run_in_executor(None, self.memory_mgr.verify_commitment, miner_id, seed, commitment)
+            session["challenge_sent"] = False
             if ok:
                 # R15: same live-connection check as register (closes the
                 # race where two miners pass register while the first is
@@ -45448,7 +45473,8 @@ class MicroCoreNode:
                     return
                 # keyed by miner_id, so an unauthenticated peer must never be
                 if not (session.get("authenticated") and session.get("miner_id") == miner_id):
-                    await ws.send_json({"type": "error", "message": "Not authenticated as miner", "code": "auth_required"})
+                    _pending = bool(session.get("challenge_sent") and session.get("miner_id") == miner_id)
+                    await ws.send_json({"type": "error", "message": "Not authenticated as miner", "code": "auth_pending" if _pending else "auth_required", "retry_after_ms": 500 if _pending else 0})
                     return
                 _inflight_since = self.consensus._inflight_moves.get(miner_id)
                 if _inflight_since is not None:
