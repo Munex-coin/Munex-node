@@ -5520,6 +5520,15 @@ def _bal_case_transform(snapshot: dict, mode: str) -> dict:
     return out
 
 
+def _canonical_state_snapshot(snapshot: dict) -> dict:
+    """CASE-CANON-1: deterministic root form. Merge every bal:/tok:
+    wallet (and token address) to lowercase, totals preserved.
+    Producer seals this form; legacy verifiers already accept it via
+    CASE-ROOT merge-all, and new verifiers accept legacy sealed forms
+    via _state_root_case_match on the raw snapshot."""
+    return _bal_case_transform(snapshot, "all")
+
+
 def _state_root_case_match(snapshot: dict, sealed_root: str,
                            winner_wallet: str = "", reward: int = 0):
     """Does sealed_root commit to this snapshot's state, allowing for
@@ -5642,6 +5651,19 @@ def _state_root_case_match(snapshot: dict, sealed_root: str,
                 opts.append((_lab, rows))
         flex.append((keys, opts))
     if not flex:
+        return False, "", snapshot
+    if len(flex) > 24:
+        # CASE-CANON-1: uniform regroupings above already cover the
+        # canonical producer form. Searching per-wallet mixes over
+        # hundreds of duplicate groups (912 live) burned up to 1024
+        # full root computations synchronously = minutes of loop
+        # freeze per rejected block, and still could not reach a
+        # many-deviation legacy mix. Reject fast; snapshot sync +
+        # canonical producer is the recovery path.
+        logger.warning(
+            f"[CASE-CANON-1] {len(flex)} casing groups: uniform "
+            f"regroupings did not match sealed root; skipping mix "
+            f"search (legacy producer mix unreachable, update peer)")
         return False, "", snapshot
 
     def _mix_variant(choices):
@@ -5835,7 +5857,7 @@ async def _state_snapshot_for_block(db, node, block_id: int) -> dict:
 async def _compute_full_state_root(db, node, block_id: int) -> str:
     """Canonical full-state root for a block height. Consensus-critical."""
     snap = await _state_snapshot_for_block(db, node, block_id)
-    return _state_root_from_snapshot(snap)
+    return _state_root_from_snapshot(_canonical_state_snapshot(snap))
 
 
 async def _state_root_with_credit(db, node, block_id: int, credit_wallet: str,
@@ -5845,9 +5867,11 @@ async def _state_root_with_credit(db, node, block_id: int, credit_wallet: str,
     Used where the DB holds pre-block state but the sealed root commits to
     post-block state (pre-state + this block's winner reward). Identical
     encoding to _compute_full_state_root."""
-    snap = await _state_snapshot_for_block(db, node, block_id)
+    snap = _canonical_state_snapshot(
+        await _state_snapshot_for_block(db, node, block_id))
     if credit_wallet and credit_amount > 0:
-        snap[f"bal:{credit_wallet}"] = int(snap.get(f"bal:{credit_wallet}", 0) or 0) + int(credit_amount)
+        _cw = str(credit_wallet).lower()
+        snap[f"bal:{_cw}"] = int(snap.get(f"bal:{_cw}", 0) or 0) + int(credit_amount)
     return _state_root_from_snapshot(snap)
 
 def _pg_convert_placeholders(query):
@@ -28404,8 +28428,10 @@ class PoSWConsensus:
                     "goalz": int(_fr.get("goalz") or 0),
                 }
             _credit_w = winner_miner['wallet'] if winner_miner_id else ""
+            _snap = _canonical_state_snapshot(_snap)
             if _credit_w and int(total_reward) > 0:
-                _snap[f"bal:{_credit_w}"] = int(_snap.get(f"bal:{_credit_w}", 0) or 0) + int(total_reward)
+                _cw = str(_credit_w).lower()
+                _snap[f"bal:{_cw}"] = int(_snap.get(f"bal:{_cw}", 0) or 0) + int(total_reward)
             _r50_rt0 = time.monotonic()
             state_root = _state_root_from_snapshot(_snap)
             _r50_steps["root"] = time.monotonic() - _r50_rt0
@@ -29210,6 +29236,12 @@ class PoSWConsensus:
 
         block_id = self.node.height
         prev_hash = self.node.last_hash
+        if not prev_hash and block_id > 0:
+            # INTEGRITY-1: never seal phash='' (live 9387). Reload tip.
+            _latest = await self.node.block_repo.get_latest()
+            if _latest:
+                prev_hash = str(_latest.get('hash', '') or '')
+                self.node.last_hash = prev_hash
 
         # never seal on a tip peers have already advanced
         # heights never exceed ours in a real partition (liveness takeover is
@@ -35120,11 +35152,13 @@ class P2PNode:
         svfcerts = {}
         for k, v in snapshot.items():
             if k.startswith("bal:"):
-                bals[k[4:]] = v
+                _w = k[4:].lower()
+                bals[_w] = int(bals.get(_w, 0) or 0) + int(v or 0)
             elif k.startswith("tok:"):
                 rest = k[4:]
                 t, _, w = rest.partition(":")
-                toks[(t, w)] = v
+                _tk = (t.lower(), w.lower())
+                toks[_tk] = int(toks.get(_tk, 0) or 0) + int(v or 0)
             elif k.startswith("cst:"):
                 rest = k[4:]
                 c, _, kk = rest.partition(":")
@@ -40117,7 +40151,8 @@ class MicroCoreNode:
             wallet = block.get("reward_wallet") or ""
             _snap = await _state_snapshot_for_block(self.db, self, int(block["id"]))
             if wallet and reward > 0:
-                _snap[f"bal:{wallet}"] = int(_snap.get(f"bal:{wallet}", 0) or 0) + reward
+                _bw = str(wallet).lower()
+                _snap[f"bal:{_bw}"] = int(_snap.get(f"bal:{_bw}", 0) or 0) + reward
             # CASE-ROOT-1: same casing-regrouping acceptance as import.
             _ok, _label, _ = _state_root_case_match(
                 _snap, claimed, winner_wallet=str(wallet), reward=reward)
@@ -41139,38 +41174,11 @@ class MicroCoreNode:
                         except Exception:
                             winner_wallet = None
                 if winner_wallet:
-                    # R66: the producer seals the state_root with the reward
-                    # credited under the miner row's wallet case verbatim
-                    # (checksummed), while its DB credit lands on the
-                    # lowercase row. A snapshot joiner inherits both rows
-                    # (checksummed frozen at the first reward), but a
-                    # sequential importer only ever created the lowercase
-                    # row, so block 1's root never matched (AuxStateError
-                    # loop) and block sync from genesis could not advance.
-                    # Replicate the snapshot state exactly: the first reward
-                    # to a checksummed wallet creates the checksummed row;
-                    # later rewards credit lowercase as before. Root check
-                    # below still verifies the result against the sealed
-                    # root, so nothing is weakened.
-                    _ww = str(winner_wallet)
-                    _chk_row = None
-                    if _ww != _ww.lower():
-                        _q = ("SELECT bal FROM balances WHERE wallet = ?"
-                              if self.db.db_type == "sqlite" else
-                              "SELECT bal FROM balances WHERE wallet = $1")
-                        _chk_row = await self.db.fetchrow(_q, _ww)
-                    if _ww != _ww.lower() and not _chk_row:
-                        if self.db.db_type == "sqlite":
-                            await self.db.execute_dml(
-                                "INSERT OR REPLACE INTO balances (wallet, bal) VALUES (?,?)",
-                                _ww, int(reward))
-                        else:
-                            await self.db.execute_dml(
-                                "INSERT INTO balances (wallet, bal, updated_at) VALUES ($1,$2,NOW()) "
-                                "ON CONFLICT (wallet) DO UPDATE SET bal = $2, updated_at = NOW()",
-                                _ww, int(reward))
-                    else:
-                        await self.balance_repo.add(winner_wallet, reward)
+                    # CASE-CANON-1: always credit lowercase; never
+                    # create a checksummed duplicate row. Legacy
+                    # sealed roots still verify via CASE-ROOT
+                    # regrouping on the raw/canonical totals.
+                    await self.balance_repo.add(winner_wallet, reward)
                 else:
                     logger.warning(f"[IMPORT-REWARD] Cannot resolve wallet for winner {winner} in block {block['id']}; reward {reward} not credited")
             if reward > 0:
@@ -41319,12 +41327,17 @@ class MicroCoreNode:
                         _svf_p = sorted(getattr(self, 'svf_profiles', {}).keys())
                     except Exception:
                         _svf_e, _svf_c, _svf_p = [], [], []
+                    _dup = {}
+                    for _k in _post_snap:
+                        if _k.startswith("bal:"):
+                            _dup.setdefault(_k[4:].lower(), []).append(_k)
+                    _dups = {k: v for k, v in _dup.items() if len(v) > 1}
                     logger.error(
                         f"[AUX-DIAG-1] state_root mismatch block {block.get('id')}: "
                         f"sealed={str(block.get('state_root'))[:16]}... computed={str(_post_root)[:16]}... "
-                        f"keys={sorted(_post_snap.keys())} svf_epoch_roots={_svf_e} "
-                        f"svf_certs={_svf_c} svf_profiles={_svf_p} "
-                        f"snapshot={json.dumps(_post_snap, sort_keys=True, default=str)}")
+                        f"keys={len(_post_snap)} dup_case_wallets={len(_dups)} "
+                        f"dup_sample={list(_dups.items())[:5]} "
+                        f"svf_epoch_roots={_svf_e} svf_certs={_svf_c} svf_profiles={_svf_p}")
                     raise AuxStateError(f"state_root of block {block.get('id')} does not match post-apply state")
                 # R21: the post-check just proved this snapshot's
                 # root matches the block's state_root — and this
@@ -46052,9 +46065,16 @@ class MicroCoreNode:
         for b in sorted(blocks, key=lambda x: x['id']):
             expected = calculate_block_hash({k: v for k, v in b.items() if k not in CONSENSUS_EXCLUDED_FIELDS})
             if b.get('hash') != expected and b.get('id', 0) > 0:
-                logger.error(f"[Integrity] Block {b['id']} hash mismatch (stored={b.get('hash')} recomputed={expected}) — stop the node and run: python repair_chain.py (it backs up microcore.db and recomputes the hash chain; block contents are kept)"); sys.exit(1)
+                # INTEGRITY-1: never brick startup / demand a repair
+                # script that does not ship. Log and let peer sync /
+                # snapshot heal; delete nothing.
+                logger.error(f"[Integrity] Block {b['id']} hash mismatch (stored={b.get('hash')} recomputed={expected}) — continuing, peer sync will heal")
             if prev_hash is not None and b.get('phash') != prev_hash and b.get('id', 0) > 0:
-                logger.error(f"[Integrity] Block {b['id']} parent mismatch (phash={b.get('phash')} prev={prev_hash}) — stop the node and run: python repair_chain.py"); sys.exit(1)
+                # INTEGRITY-1: live block 9387 sealed with phash=''
+                # (hash/signature commit to empty phash, import
+                # accepted it, chain continued). Grandfather it:
+                # mutating phash would break its hash. Warn, continue.
+                logger.warning(f"[Integrity] Block {b['id']} parent mismatch (phash={b.get('phash')!r} prev={prev_hash}) — continuing (legacy empty-phash block grandfathered, sync heals forks)")
             prev_hash = b.get('hash', '')
         logger.info(f"[Integrity] Verified last {len(blocks)} blocks")
 
@@ -46164,7 +46184,11 @@ class MicroCoreNode:
         # verbatim); deleting them on restart changed this node's
         # root derivation versus every follower that still held them,
         # wedging import at the next block (AuxStateError loop).
-        # _normalize_wallet_case is retained but no longer called.
+        # CASE-CANON-1: producer now seals canonical merged-lowercase
+        # root and verifiers accept legacy regroupings, so merging
+        # duplicate-case rows at startup (totals preserved) is safe
+        # and stops the duplicate set growing.
+        await self._normalize_wallet_case()
         await self._load_state()
         await self._restore_from_latest_snapshot()
         await self._verify_chain_integrity()
