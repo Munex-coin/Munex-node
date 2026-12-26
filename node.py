@@ -10908,7 +10908,18 @@ async def _send_json_offloop(ws, payload, label="", miner_id=""):
     Logs payload bytes + RSS when large or slow."""
     import asyncio as _aio, json as _json, time as _time
     _t0 = _time.monotonic()
-    text = await _aio.get_running_loop().run_in_executor(None, _json.dumps, payload)
+    # SYNC-SLOW-1: 300-byte acks waited 1-2 s in the saturated
+    # default executor queue. Serialize small payloads inline
+    # (microseconds); only large maze payloads go off-loop.
+    _open_len = 0
+    try:
+        _open_len = len(((payload.get("maze") or {}).get("open") or [])) if isinstance(payload, dict) else 0
+    except Exception:
+        _open_len = 999999
+    if label == "maze_move_ack" and _open_len < 20000:
+        text = _json.dumps(payload)
+    else:
+        text = await _aio.get_running_loop().run_in_executor(None, _json.dumps, payload)
     await _aio.wait_for(ws.send_str(text), timeout=15.0)
     _dt = _time.monotonic() - _t0
     if len(text) > 1000000 or _dt > 1.0:
@@ -30894,7 +30905,16 @@ class PoSWConsensus:
             all_mazes = _r48_window
         else:
             self._r48_ghost_tick_cursor = 0
+        _ghost_t0 = time.monotonic()
+        _ghost_done = 0
         for mz in all_mazes:
+            # SYNC-SLOW-1: sequential BFS/DB per maze took 1.1-4.1 s
+            # per tick at 66 miners, starving acks/sync. Budget the
+            # tick at 0.5 s; unstepped mazes keep their nonce gate
+            # and step next tick (deferred, never lost).
+            if _ghost_done and time.monotonic() - _ghost_t0 > 0.5:
+                break
+            _ghost_done += 1
             mid = mz["maze_id"]
             sz = int(mz["size"])
             if sz > 5:
@@ -32749,8 +32769,8 @@ class P2PNode:
             elif msg_type == MSG_GET_BLOCKS:
                 try:
                     req = json.loads(data.decode())
-                    start = req.get("start", 0)
-                    end = req.get("end", self.node.height)
+                    start = max(0, int(req.get("start", 0) or 0))
+                    end = min(int(req.get("end", self.node.height) or 0), int(self.node.height) - 1)
                     if end - start + 1 > SYNC_BATCH_BLOCKS:
                         end = start + SYNC_BATCH_BLOCKS - 1
                     blocks = await self.node.get_blocks_range(start, end)
@@ -32881,11 +32901,18 @@ class P2PNode:
                         _bid = int(block_data.get("id", 0) or 0)
                         # The window must cover the supplied block AND the
                         # never heal the divergence. peer.height is the
-                        _start = max(0, _bid - 100)
                         _peer_tail = int(getattr(peer, "height", 0) or 0) - 1
                         _end = max(_bid, _peer_tail)
                         if _end < _bid:
                             _end = _bid
+                        # SYNC-SLOW-1: server caps at 50 from start;
+                        # a 100-wide window returned only old blocks.
+                        # Missing range first, else tip window.
+                        if _bid >= int(getattr(self.node, "height", 0) or 0):
+                            _start = int(getattr(self.node, "height", 0) or 0)
+                            _end = min(_end, _start + SYNC_BATCH_BLOCKS - 1)
+                        else:
+                            _start = max(0, _end - SYNC_BATCH_BLOCKS + 1)
                         _fp = json.dumps({"start": _start, "end": _end}).encode()
                         await self._send_message(peer, MSG_GET_BLOCKS, _fp)
                     if peer.height > self.node.height:
@@ -35287,12 +35314,27 @@ class P2PNode:
                 await db.execute_dml("DELETE FROM maze_attestations")
                 for mid, a in mazeatts.items():
                     await db.execute_dml(_ins("maze_attestations", ["maze_id", "last_size", "last_block", "last_block_hash", "pubkey"]), mid, int(a.get("last_size", 5)), int(a.get("last_block", 0)), a.get("last_block_hash", ""), a.get("pubkey", ""))
+                # SYNC-SLOW-1: snapshot maze rows carry no
+                # growthcount/movenonce (not state-root committed);
+                # wiping them to 0 made every local miner's signed
+                # growthcount mismatch the row -> SIG FAIL flood
+                # that resync never healed. Preserve local row
+                # progress for the same maze_id+minerid.
+                _prev_mazes = {}
+                try:
+                    for _pr in (await db.fetch("SELECT * FROM minermazes") or []):
+                        _pd = dict(_pr)
+                        _prev_mazes[str(_pd.get("maze_id"))] = _pd
+                except Exception:
+                    _prev_mazes = {}
                 await db.execute_dml("DELETE FROM minermazes")
                 maze_cols = ["maze_id", "minerid", "size", "walldensityppm", "seed", "posx", "posy", "posz", "goalx", "goaly", "goalz", "movenonce", "consecutivewallhits", "turbulenceppm", "growthcount", "knowledge", "lastgoalheight", "lastactiveheight", "mazeroot", "invitedguest", "guestlock", "lastknowledgeheight", "createdat", "updatedat", "ghostx", "ghosty", "ghostz"]
                 for mid, m in mazes.items():
                     att = mazeatts.get(mid, {})
                     size = int(att.get("last_size", 5)) if att else 5
-                    await db.execute_dml(_ins("minermazes", maze_cols), mid, m.get("minerid", ""), size, int(m.get("walldensityppm", 0)), str(m.get("seed", "")), 0, 0, 0, int(m.get("goalx", 0)), int(m.get("goaly", 0)), int(m.get("goalz", 0)), 0, 0, 0, 0, 0, 0, height, "", "", "", 0, now, now, 0, 0, 0)
+                    _pv = _prev_mazes.get(str(mid)) or {}
+                    _same = str(_pv.get("minerid") or "") == str(m.get("minerid", ""))
+                    await db.execute_dml(_ins("minermazes", maze_cols), mid, m.get("minerid", ""), size, int(m.get("walldensityppm", 0)), str(m.get("seed", "")), int(_pv.get("posx", 0) or 0) if _same else 0, int(_pv.get("posy", 0) or 0) if _same else 0, int(_pv.get("posz", 0) or 0) if _same else 0, int(m.get("goalx", 0)), int(m.get("goaly", 0)), int(m.get("goalz", 0)), int(_pv.get("movenonce", 0) or 0) if _same else 0, int(_pv.get("consecutivewallhits", 0) or 0) if _same else 0, int(_pv.get("turbulenceppm", 0) or 0) if _same else 0, int(_pv.get("growthcount", 0) or 0) if _same else 0, int(_pv.get("knowledge", 0) or 0) if _same else 0, int(_pv.get("lastgoalheight", 0) or 0) if _same else 0, height, str(_pv.get("mazeroot", "") or "") if _same else "", "", "", int(_pv.get("lastknowledgeheight", 0) or 0) if _same else 0, now, now, int(_pv.get("ghostx", 0) or 0) if _same else 0, int(_pv.get("ghosty", 0) or 0) if _same else 0, int(_pv.get("ghostz", 0) or 0) if _same else 0)
                 await db.execute_dml("DELETE FROM svf_profiles")
                 for tok, reg in svfregs.items():
                     profile = {"schema_version": SVF_PROFILE_SCHEMA_VERSION, "family_id": SVF_PROFILE_FAMILY_ID, "sample_blocks": int(reg.get("sample_blocks", 0)), "min_distinct_winners": int(reg.get("min_distinct_winners", 0)), "min_growth_blocks": int(reg.get("min_growth_blocks", 0)), "min_total_attestation_weight": int(reg.get("min_total_attestation_weight", 0))}
@@ -35787,10 +35829,17 @@ class P2PNode:
                 self.node._producing_enabled = True
                 logger.info("[Sync] Caught up to peer height - re-enabling block production.")
             if best_height == self.node.height:
-                # continue) never fetched the fork, so equal-height splits
-                _fh_start = max(0, self.node.height - 51)
-                _fh_payload = json.dumps({"start": _fh_start, "end": self.node.height + 1}).encode()
-                await self._send_message(best_peer, MSG_GET_BLOCKS, _fh_payload)
+                # SYNC-SLOW-1: equal-height fork check was every cycle
+                # asking [h-51,h+1]; server caps batches at 50 from the
+                # START, so both nodes re-imported the same old 50
+                # blocks forever (log: ids 9533-9582 at height 9584).
+                # Ask only the tip window, at most once per 120 s.
+                _fh_now = time.time()
+                if _fh_now - getattr(self, "_fork_check_ts", 0.0) >= 120.0:
+                    self._fork_check_ts = _fh_now
+                    _fh_start = max(0, self.node.height - 10)
+                    _fh_payload = json.dumps({"start": _fh_start, "end": self.node.height - 1}).encode()
+                    await self._send_message(best_peer, MSG_GET_BLOCKS, _fh_payload)
                 continue
             if best_height < self.node.height:
                 continue
@@ -36018,6 +36067,17 @@ class P2PNode:
     async def sync_with_peers(self):
         if not self.peers:
             return
+        # SYNC-SLOW-1: every MSG_NEW_BLOCK/MSG_BLOCKS spawned a sync
+        # request for the same tip range while the first import was
+        # still verifying (log: 'Starting sync 9576->9579' x20).
+        # One request per (local height) per 5 s; _sync_loop remains
+        # the periodic driver and is not gated by this.
+        _sw_now = time.time()
+        _sw_key = int(getattr(self.node, "height", 0) or 0)
+        if getattr(self, "_sync_req_key", None) == _sw_key and _sw_now - getattr(self, "_sync_req_ts", 0.0) < 5.0:
+            return
+        self._sync_req_key = _sw_key
+        self._sync_req_ts = _sw_now
         _sw_peers = self._alive_peers(list(self.peers.values()))
         best_peer = max(_sw_peers, key=lambda p: p.height)
         # R66: same policy as _sync_loop - snapshot first only
@@ -39330,6 +39390,30 @@ class MicroCoreNode:
         # missing when block 1 was first imported and its state_root check
         # failed until some later _load_state applied the alloc. Apply it
         # (idempotent, marker-guarded) before importing anything.
+        # SYNC-SLOW-1: drop already-present identical blocks (and
+        # in-batch duplicates) BEFORE prewarm/import-lock. Peers
+        # re-delivered the same 50 old blocks every sync cycle;
+        # each delivery queued behind verify. Differing-hash fork
+        # blocks below the tip are kept for reorg handling.
+        try:
+            _known = {int(b.get("id", -1)): str(b.get("hash", ""))
+                      for b in (getattr(self, "blocks", None) or []) if isinstance(b, dict)}
+            _seen_ids = set(); _fresh = []
+            for _b in (blocks_data or []):
+                if not isinstance(_b, dict):
+                    continue
+                _bid2 = int(_b.get("id", -1))
+                if (_bid2, str(_b.get("hash", ""))) in _seen_ids:
+                    continue
+                _seen_ids.add((_bid2, str(_b.get("hash", ""))))
+                if _bid2 < int(self.height) and _known.get(_bid2) == str(_b.get("hash", "")) and _b.get("hash"):
+                    continue
+                _fresh.append(_b)
+            if blocks_data and not _fresh:
+                return None
+            blocks_data = _fresh
+        except Exception:
+            pass
         try:
             await self._ensure_genesis_alloc()
         except Exception as _ga_e:
@@ -45440,6 +45524,23 @@ class MicroCoreNode:
                             # return a later nonce (stale ack), and the
                             # miner then burns the full 30 s MOVE_TIMEOUT.
                             ack["movenonce"] = move_nonce
+                            # SYNC-SLOW-1: surface resync at top level
+                            # (miners ignored nested state) and after
+                            # 3 consecutive SIG fails close the socket
+                            # so the miner re-registers and adopts the
+                            # row growthcount/nonce instead of flooding.
+                            if isinstance(state, dict) and state.get("code") == "sig_fail_resync":
+                                ack["code"] = "sig_fail_resync"
+                                ack["resync"] = state
+                                _streaks = getattr(self, "_sig_fail_streak", None)
+                                if _streaks is None:
+                                    _streaks = self._sig_fail_streak = {}
+                                _streaks[miner_id] = _streaks.get(miner_id, 0) + 1
+                                ack["sig_fail_streak"] = _streaks[miner_id]
+                            elif success:
+                                _streaks = getattr(self, "_sig_fail_streak", None)
+                                if _streaks:
+                                    _streaks.pop(miner_id, None)
                             _ack_row = await self.maze_repo.get_for_miner(miner_id, maze_id)
                             if _ack_row:
                                 ack["growthcount"] = int(_ack_row["growthcount"])
@@ -45476,6 +45577,12 @@ class MicroCoreNode:
                                 try:
                                     await _send_json_offloop(ws, ack, "maze_move_ack", miner_id)
                                 except Exception:
+                                    return
+                                if ack.get("sig_fail_streak", 0) >= 3:
+                                    try:
+                                        await ws.close(code=1012, message=b"sig_fail_resync: re-register")
+                                    except Exception:
+                                        pass
                                     return
                         if (success or state.get("type") == "wall_hit") and getattr(self, 'p2p', None):
                             try:
