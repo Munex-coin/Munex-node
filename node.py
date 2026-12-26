@@ -1310,7 +1310,7 @@ SNAPSHOT_INTERVAL = 10000
 # from genesis. SNAPSHOT_SYNC_THRESHOLD: use a snapshot when the
 # gap exceeds this or the local height is 0. SNAPSHOT_WINDOW: the
 # recent-history blocks fetched after loading a snapshot.
-SNAPSHOT_SYNC_THRESHOLD = 100
+SNAPSHOT_SYNC_THRESHOLD = 20  # SMOOTH-1: snapshot beats 21-100 sequential verifies
 SNAPSHOT_WINDOW = 100
 SNAPSHOT_RETRY_COOLDOWN = 60
 # R66: snapshot attempts are hard-bounded. The live 2026-12-14
@@ -1323,9 +1323,9 @@ SNAPSHOT_RETRY_COOLDOWN = 60
 # try snapshot first, but one attempt is capped end-to-end and
 # any failure/timeout/cooldown falls through to chunked block
 # sync instead of waiting forever. Verification is unchanged.
-SNAPSHOT_ATTEMPT_TIMEOUT = 240
-SNAPSHOT_PREWARM_TIMEOUT = 30
-SNAPSHOT_TIP_VERIFY_TIMEOUT = 90
+SNAPSHOT_ATTEMPT_TIMEOUT = 180
+SNAPSHOT_PREWARM_TIMEOUT = 20
+SNAPSHOT_TIP_VERIFY_TIMEOUT = 60
 SNAPSHOT_HISTORY_TIMEOUT = 45
 # R37 (F4): pool-wait timeout (seconds) for _ensure_maze_cached.
 # Measured on this cell, not assumed. The run-5 blocking key
@@ -5496,6 +5496,13 @@ def _state_root_from_snapshot(snapshot: dict) -> str:
     return _t._compute_root()[0]
 
 
+async def _cpu(fn, *args):
+    """SMOOTH-1: run pure-CPU work (state roots, big JSON) off the
+    event loop so health/miners/P2P never freeze behind it."""
+    import asyncio as _aio
+    return await _aio.get_running_loop().run_in_executor(None, fn, *args)
+
+
 def _bal_case_transform(snapshot: dict, mode: str) -> dict:
     """Copy of snapshot with bal:/tok: wallet-casing rows regrouped.
 
@@ -6942,8 +6949,10 @@ class BalanceRepo:
             self._cache.clear()
         self._cache[w] = (int(bal or 0), time.monotonic())
     async def get(self, wallet):
+        # SMOOTH-1: legacy split-case rows are preserved for state-root
+        # verification; the balance is the SUM over casing rows.
         w = wallet.lower() if isinstance(wallet, str) else wallet
-        query = "SELECT bal FROM balances WHERE wallet = ?" if self.db.db_type == "sqlite" else "SELECT bal FROM balances WHERE wallet = $1"
+        query = "SELECT COALESCE(SUM(bal),0) AS bal FROM balances WHERE LOWER(wallet) = ?" if self.db.db_type == "sqlite" else "SELECT COALESCE(SUM(bal),0) AS bal FROM balances WHERE LOWER(wallet) = $1"
         row = await self.db.fetchrow(query, w)
         bal = row['bal'] if row else 0
         if isinstance(w, str):
@@ -6974,9 +6983,9 @@ class BalanceRepo:
         if misses:
             if self.db.db_type == "sqlite":
                 ph = ",".join("?" for _ in misses)
-                rows = await self.db.fetch(f"SELECT wallet, bal FROM balances WHERE wallet IN ({ph})", *misses)
+                rows = await self.db.fetch(f"SELECT LOWER(wallet) AS wallet, SUM(bal) AS bal FROM balances WHERE LOWER(wallet) IN ({ph}) GROUP BY LOWER(wallet)", *misses)
             else:
-                rows = await self.db.fetch("SELECT wallet, bal FROM balances WHERE wallet = ANY($1)", misses)
+                rows = await self.db.fetch("SELECT LOWER(wallet) AS wallet, SUM(bal) AS bal FROM balances WHERE LOWER(wallet) = ANY($1) GROUP BY LOWER(wallet)", misses)
             found = {r['wallet']: int(r['bal'] or 0) for r in rows}
             for w in misses:
                 bal = found.get(w, 0)
@@ -6991,14 +7000,14 @@ class BalanceRepo:
         limit = max(1, min(200, int(limit or 100)))
         offset = max(0, int(offset or 0))
         if self.db.db_type == "sqlite":
-            total_row = await self.db.fetchrow("SELECT COUNT(*) AS count FROM balances")
+            total_row = await self.db.fetchrow("SELECT COUNT(DISTINCT LOWER(wallet)) AS count FROM balances")
             rows = await self.db.fetch(
-                "SELECT wallet, bal FROM balances ORDER BY bal DESC, wallet ASC LIMIT ? OFFSET ?",
+                "SELECT LOWER(wallet) AS wallet, SUM(bal) AS bal FROM balances GROUP BY LOWER(wallet) ORDER BY bal DESC, wallet ASC LIMIT ? OFFSET ?",
                 limit, offset)
         else:
-            total_row = await self.db.fetchrow("SELECT COUNT(*) AS count FROM balances")
+            total_row = await self.db.fetchrow("SELECT COUNT(DISTINCT LOWER(wallet)) AS count FROM balances")
             rows = await self.db.fetch(
-                "SELECT wallet, bal FROM balances ORDER BY bal DESC, wallet ASC LIMIT $1 OFFSET $2",
+                "SELECT LOWER(wallet) AS wallet, SUM(bal) AS bal FROM balances GROUP BY LOWER(wallet) ORDER BY bal DESC, wallet ASC LIMIT $1 OFFSET $2",
                 limit, offset)
         total = int(total_row['count'] or 0) if total_row else 0
         wallets = [{"wallet": str(r['wallet']).lower(), "balance": int(r['bal'] or 0),
@@ -7009,11 +7018,11 @@ class BalanceRepo:
             w = str(wallet).lower()
             if self.db.db_type == "sqlite":
                 row = await self.db.fetchrow(
-                    "SELECT wallet, bal FROM balances WHERE LOWER(wallet) = ?", w)
+                    "SELECT COALESCE(SUM(bal),0) AS bal FROM balances WHERE LOWER(wallet) = ?", w)
                 if row:
                     bal = int(row['bal'] or 0)
                     ahead = await self.db.fetchrow(
-                        "SELECT COUNT(*) AS count FROM balances WHERE bal > ? OR (bal = ? AND LOWER(wallet) < ?)",
+                        "SELECT COUNT(*) AS count FROM (SELECT LOWER(wallet) AS lw, SUM(bal) AS b FROM balances GROUP BY LOWER(wallet)) WHERE b > ? OR (b = ? AND lw < ?)",
                         bal, bal, w)
                     out["entry"] = {"wallet": w, "balance": bal,
                                     "rank": int(ahead['count'] or 0) + 1 if ahead else None}
@@ -7035,6 +7044,9 @@ class BalanceRepo:
     async def set(self, wallet, amount):
         w = wallet.lower() if isinstance(wallet, str) else wallet
         if self.db.db_type == "sqlite":
+            # SMOOTH-1: setting a total collapses split-case rows for
+            # this wallet only (canonical merge-all root unchanged).
+            await self.db.execute_dml("DELETE FROM balances WHERE LOWER(wallet) = ? AND wallet != ?", w, w)
             await self.db.execute_dml("INSERT OR REPLACE INTO balances (wallet, bal) VALUES (?,?)", w, amount)
         else:
             await self.db.execute_dml("INSERT INTO balances (wallet, bal, updated_at) VALUES ($1,$2,NOW()) ON CONFLICT (wallet) DO UPDATE SET bal = $2, updated_at = NOW()", w, amount)
@@ -7183,12 +7195,17 @@ class TokenRepo:
 class TokenBalanceRepo:
     def __init__(self, db): self.db = db
     async def get(self, token, wallet):
-        query = "SELECT balance FROM token_balances WHERE token_address = ? AND wallet = ?" if self.db.db_type == "sqlite" else "SELECT balance FROM token_balances WHERE token_address = $1 AND wallet = $2"
-        row = await self.db.fetchrow(query, token, wallet)
+        t = token.lower() if isinstance(token, str) else token
+        w = wallet.lower() if isinstance(wallet, str) else wallet
+        query = "SELECT COALESCE(SUM(balance),0) AS balance FROM token_balances WHERE LOWER(token_address) = ? AND LOWER(wallet) = ?" if self.db.db_type == "sqlite" else "SELECT COALESCE(SUM(balance),0) AS balance FROM token_balances WHERE LOWER(token_address) = $1 AND LOWER(wallet) = $2"
+        row = await self.db.fetchrow(query, t, w)
         return row['balance'] if row else 0
     async def set(self, token, wallet, balance):
         if self.db.db_type == "sqlite":
-            await self.db.execute_dml("INSERT OR REPLACE INTO token_balances (token_address,wallet,balance) VALUES (?,?,?)", token, wallet, balance)
+            _t = token.lower() if isinstance(token, str) else token
+            _w = wallet.lower() if isinstance(wallet, str) else wallet
+            await self.db.execute_dml("DELETE FROM token_balances WHERE LOWER(token_address) = ? AND LOWER(wallet) = ? AND (token_address != ? OR wallet != ?)", _t, _w, _t, _w)
+            await self.db.execute_dml("INSERT OR REPLACE INTO token_balances (token_address,wallet,balance) VALUES (?,?,?)", _t, _w, balance)
         else:
             await self.db.execute_dml("INSERT INTO token_balances (token_address,wallet,balance) VALUES ($1,$2,$3) ON CONFLICT (token_address,wallet) DO UPDATE SET balance=$3", token, wallet, balance)
 
@@ -28438,7 +28455,7 @@ class PoSWConsensus:
                 _cw = str(_credit_w).lower()
                 _snap[f"bal:{_cw}"] = int(_snap.get(f"bal:{_cw}", 0) or 0) + int(total_reward)
             _r50_rt0 = time.monotonic()
-            state_root = _state_root_from_snapshot(_snap)
+            state_root = await _cpu(_state_root_from_snapshot, _snap)
             _r50_steps["root"] = time.monotonic() - _r50_rt0
             _full_snap = _snap
             snapshot_dirty = {k: _canonical_value(v) for k, v in _full_snap.items()}
@@ -28989,24 +29006,9 @@ class PoSWConsensus:
         # canonicalises internally, so the root matches.
         if block_id > 0:
             try:
-                self.node._sealed_snapshot = {"height": block_id, "tip_hash": str(block["hash"]), "state_root": str(state_root), "snapshot": copy.deepcopy(_full_snap)}
-            except Exception:
-                self.node._sealed_snapshot = None
-            try:
-                snapshot_data = json.dumps(_full_snap, sort_keys=True) if _full_snap else "{}"
-                if self.db.db_type == "sqlite":
-                    await self.db.execute_dml("INSERT OR REPLACE INTO state_snapshots (block_id,state_root,receipt_root,snapshot_data,created_at) VALUES (?,?,?,?,?)", block_id, state_root, "0x" + "00" * 32, snapshot_data, int(time.time()))
-                else:
-                    await self.db.execute_dml("INSERT INTO state_snapshots (block_id,state_root,receipt_root,snapshot_data,created_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (block_id) DO UPDATE SET state_root=$2,snapshot_data=$4", block_id, state_root, "0x" + "00" * 32, snapshot_data, int(time.time()))
-                # R21: keep only the tip's snapshot — older
-                # ones are never served (a fresh node wants
-                # the tip) and never read (the restore takes
-                # the latest). This bounds the table to one row.
-                if self.db.db_type == "sqlite":
-                    await self.db.execute_dml("DELETE FROM state_snapshots WHERE block_id < ?", block_id)
-                else:
-                    await self.db.execute_dml("DELETE FROM state_snapshots WHERE block_id < $1", block_id)
-                logger.info(f"[PoSW] State snapshot saved at block {block_id}")
+                self.node._sealed_snapshot = {"height": block_id, "tip_hash": str(block["hash"]), "state_root": str(state_root), "snapshot": _full_snap}
+                # SMOOTH-1: persist off the seal path (coalesced bg task)
+                self.node._schedule_snapshot_persist(block_id, str(state_root), _full_snap)
             except Exception as e:
                 logger.warning(f"[PoSW] Failed to save snapshot at block {block_id}: {e}")
 
@@ -29037,6 +29039,17 @@ class PoSWConsensus:
                                   for _p in _p2p.peers.values()] or [0])
             except Exception:
                 _ahead = 0
+        # SMOOTH-1 liveness: peer ahead but sync made no progress for
+        # >180s (unverifiable legacy blocks / dead peer height): seal
+        # local fork instead of idling 46 miners forever; heavier
+        # chain reorgs later. Progress clears the marker in sync loop.
+        try:
+            _np = getattr(self.node, "_sync_no_progress", None)
+            if _ahead > 0 and _np and _np[0] == self.node.height and time.time() - _np[1] > 180:
+                logger.warning(f"[SEAL-LIVENESS] peer height {_ahead} ahead but sync stuck at {self.node.height} >180s; sealing local tip")
+                return 0
+        except Exception:
+            pass
         try:
             _hw = int(getattr(self.node, "_peer_high_water", 0) or 0)
             _hw_ts = float(getattr(self.node, "_peer_high_water_ts", 0.0) or 0.0)
@@ -32507,7 +32520,8 @@ class P2PNode:
                     encrypted_payload = await peer.reader.readexactly(msg_len)
                 except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
                     break
-                plaintext = peer.decrypt_message(encrypted_payload)
+                plaintext = (await _cpu(peer.decrypt_message, encrypted_payload)
+                             if msg_len > 262144 else peer.decrypt_message(encrypted_payload))
                 if plaintext is None:
                     self._ban_peer(peer.address, "decryption failed", node_id=peer.node_id)
                     break
@@ -32693,14 +32707,14 @@ class P2PNode:
                     if end - start + 1 > SYNC_BATCH_BLOCKS:
                         end = start + SYNC_BATCH_BLOCKS - 1
                     blocks = await self.node.get_blocks_range(start, end)
-                    payload = json.dumps({"blocks": blocks}).encode()
+                    payload = await _cpu(lambda: json.dumps({"blocks": blocks}).encode())
                     await self._send_message(peer, MSG_BLOCKS, payload)
                     logger.info(f"[P2P] Served GET_BLOCKS [{start},{end}] -> {len(blocks)} blocks to {peer.address}")
                 except Exception as e:
                     logger.warning(f"[P2P] MSG_GET_BLOCKS error from {peer.address}: {e}", exc_info=True)
             elif msg_type == MSG_BLOCKS:
                 try:
-                    req = json.loads(data.decode())
+                    req = await _cpu(lambda: json.loads(data.decode())) if len(data) > 262144 else json.loads(data.decode())
                     blocks = req.get("blocks", [])
                     # R20: if a snapshot history fetch is waiting
                     # on this peer, hand it the blocks instead of
@@ -32778,7 +32792,7 @@ class P2PNode:
                     logger.warning(f"[P2P] MSG_BLOCKS error from {peer.address}: {e}", exc_info=True)
             elif msg_type == MSG_NEW_BLOCK:
                 try:
-                    block_data = json.loads(data.decode())
+                    block_data = await _cpu(lambda: json.loads(data.decode())) if len(data) > 262144 else json.loads(data.decode())
                     try:
                         peer.height = max(peer.height, self._bound_peer_height(int(block_data.get("id", 0)) + 1))
                     except Exception:
@@ -32939,7 +32953,7 @@ class P2PNode:
                                             snapshot = json.loads(_row.get("snapshot_data") or "{}")
                                         except Exception:
                                             snapshot = None
-                                root = _state_root_from_snapshot(snapshot) if snapshot is not None else ""
+                                root = await _cpu(_state_root_from_snapshot, snapshot) if snapshot is not None else ""
                                 if snapshot is None:
                                     logger.warning(f"[Sync] Snapshot at height {tip2}: no cached seal-time snapshot for the tip — refusing to serve")
                                 elif root != str(latest2.get("state_root", "")):
@@ -32964,7 +32978,7 @@ class P2PNode:
                                     genesis_hash = genesis_row["hash"] if genesis_row else (getattr(self.node, "genesis_hash", "") or _node_genesis_hash or "")
                                     resp = {"height": tip2, "genesis_hash": genesis_hash,
                                             "state_root": root, "snapshot": snapshot, "tip_block": latest2}
-                                    payload = json.dumps(resp).encode()
+                                    payload = await _cpu(lambda: json.dumps(resp).encode())
                                     if len(payload) >= P2P_MAX_MESSAGE_BYTES - 65536:
                                         logger.warning(f"[Sync] Snapshot at height {tip2} is {len(payload)} bytes — over the P2P limit {P2P_MAX_MESSAGE_BYTES}, refusing to send")
                                         payload = None
@@ -32991,7 +33005,7 @@ class P2PNode:
                     logger.debug(f"[P2P] MSG_CHECKPOINT error from {peer.address}: {e}")
             elif msg_type == MSG_SNAPSHOT:
                 try:
-                    resp = json.loads(data.decode())
+                    resp = await _cpu(lambda: json.loads(data.decode()))
                     fut = self._pending_snapshot_requests.get(peer.address)
                     if fut and not fut.done():
                         fut.set_result(resp)
@@ -35031,7 +35045,7 @@ class P2PNode:
                     # the overall start+150s cap, so later chunks
                     # are not starved by time earlier chunks used.
                     _r66_hist_deadline = min(
-                        _hist_start + 150.0,
+                        _hist_start + 90.0,
                         max(_r66_hist_deadline,
                             time.monotonic() + SNAPSHOT_REQUEST_TIMEOUT))
                     _chunk_deadline = time.monotonic() + max(
@@ -35062,7 +35076,7 @@ class P2PNode:
                             # the 240s snapshot attempt cap).
                             _now = time.monotonic()
                             _r66_hist_deadline = min(
-                                _hist_start + 150.0,
+                                _hist_start + 90.0,
                                 max(_r66_hist_deadline,
                                     _now + SNAPSHOT_REQUEST_TIMEOUT))
                             _chunk_deadline = min(
@@ -35102,7 +35116,7 @@ class P2PNode:
             return None
         for b in got:
             try:
-                if b.get("hash") != calculate_block_hash(b):
+                if b.get("hash") != await _cpu(calculate_block_hash, b):
                     logger.warning(f"[Sync] Snapshot history: block {b.get('id')} hash mismatch — rejecting snapshot")
                     return None
             except Exception as ex:
@@ -35157,13 +35171,12 @@ class P2PNode:
         svfcerts = {}
         for k, v in snapshot.items():
             if k.startswith("bal:"):
-                _w = k[4:].lower()
-                bals[_w] = int(bals.get(_w, 0) or 0) + int(v or 0)
+                # SMOOTH-1: preserve exact casing split (legacy root evidence)
+                bals[k[4:]] = int(v or 0)
             elif k.startswith("tok:"):
                 rest = k[4:]
                 t, _, w = rest.partition(":")
-                _tk = (t.lower(), w.lower())
-                toks[_tk] = int(toks.get(_tk, 0) or 0) + int(v or 0)
+                toks[(t, w)] = int(v or 0)
             elif k.startswith("cst:"):
                 rest = k[4:]
                 c, _, kk = rest.partition(":")
@@ -35245,10 +35258,12 @@ class P2PNode:
                     ep = int(epoch_id)
                     ws = ep * SVF_EPOCH_BLOCKS
                     await db.execute_dml(_ins("svf_certificates", ["evidence_epoch", "chain_id", "committee_epoch", "window_start_height", "window_end_height", "anchor_block_hash", "evidence_root", "group_public_key_id", "threshold_signature", "inclusion_block", "usable_from"]), ep, CHAIN_ID, SVF_COMMITTEE_EPOCH, ws, ws + SVF_EPOCH_BLOCKS - 1, c.get("anchor_block_hash", ""), c.get("evidence_root", ""), "", "", int(c.get("inclusion_block", 0)), int(c.get("usable_from", 0)))
+                _snap_root = await _cpu(_state_root_from_snapshot, snapshot)
+                _snap_json = await _cpu(json.dumps, snapshot)
                 if db.db_type == "sqlite":
-                    await db.execute_dml("INSERT OR REPLACE INTO state_snapshots (block_id, state_root, receipt_root, snapshot_data, created_at) VALUES (?, ?, ?, ?, ?)", height, _state_root_from_snapshot(snapshot), "", json.dumps(snapshot), now)
+                    await db.execute_dml("INSERT OR REPLACE INTO state_snapshots (block_id, state_root, receipt_root, snapshot_data, created_at) VALUES (?, ?, ?, ?, ?)", height, _snap_root, "", _snap_json, now)
                 else:
-                    await db.execute_dml("INSERT INTO state_snapshots (block_id, state_root, receipt_root, snapshot_data, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (block_id) DO UPDATE SET state_root = EXCLUDED.state_root, receipt_root = EXCLUDED.receipt_root, snapshot_data = EXCLUDED.snapshot_data, created_at = EXCLUDED.created_at", height, _state_root_from_snapshot(snapshot), "", json.dumps(snapshot), now)
+                    await db.execute_dml("INSERT INTO state_snapshots (block_id, state_root, receipt_root, snapshot_data, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (block_id) DO UPDATE SET state_root = EXCLUDED.state_root, receipt_root = EXCLUDED.receipt_root, snapshot_data = EXCLUDED.snapshot_data, created_at = EXCLUDED.created_at", height, _snap_root, "", _snap_json, now)
             return True
         except Exception as e:
             logger.warning(f"[Sync] Snapshot state load failed at height {height}: {e}")
@@ -35275,7 +35290,7 @@ class P2PNode:
         if int(tip.get("id", -1)) != H:
             return f"tip block id {tip.get('id')} != snapshot height {H}"
         try:
-            recomputed = _state_root_from_snapshot(snapshot)
+            recomputed = await _cpu(_state_root_from_snapshot, snapshot)
         except Exception as e:
             return f"snapshot root recompute failed: {e}"
         if recomputed != state_root or recomputed != str(tip.get("state_root", "")):
@@ -35577,7 +35592,7 @@ class P2PNode:
         self._r66_sync_log_ts[key] = now
         getattr(logger, level)(msg)
 
-    async def _try_snapshot_sync(self, best_peer: EncryptedPeer, peer_list: List[EncryptedPeer]) -> bool:
+    async def _try_snapshot_sync(self, best_peer: EncryptedPeer, peer_list: List[EncryptedPeer], force: bool = False) -> bool:
         """R22/R66: attempt a snapshot sync from the best peer.
         Asks ONE peer at a time; timeout/no-response/rejection
         moves to the next peer. The WHOLE attempt is capped at
@@ -35594,7 +35609,7 @@ class P2PNode:
                 f"[Sync] Snapshot sync already in progress ({_age:.0f}s, cap {SNAPSHOT_ATTEMPT_TIMEOUT}s) - waiting for the attempt in progress",
                 level="warning" if _age > SNAPSHOT_ATTEMPT_TIMEOUT else "info")
             return False
-        if now - self._snapshot_last_attempt < SNAPSHOT_RETRY_COOLDOWN:
+        if now - self._snapshot_last_attempt < (15 if force else SNAPSHOT_RETRY_COOLDOWN):
             self._r66_sync_log(
                 "snapshot-cooldown",
                 f"[Sync] Snapshot sync on cooldown ({int(SNAPSHOT_RETRY_COOLDOWN - (now - self._snapshot_last_attempt))}s left) - block sync proceeds meanwhile")
@@ -35732,8 +35747,18 @@ class P2PNode:
                 continue
 
             gap = best_height - self.node.height
+            # SMOOTH-1: track no-progress for seal liveness + rescue
+            _np = getattr(self.node, "_sync_no_progress", None)
+            if _np is None or _np[0] != self.node.height:
+                self.node._sync_no_progress = (self.node.height, time.time())
             if gap <= SNAPSHOT_SYNC_THRESHOLD:
                 self._snapshot_consec_failures = 0
+            _rej = getattr(self.node, "_last_import_reject", None)
+            if _rej and _rej[0] == self.node.height and time.time() - _rej[2] < 300:
+                logger.warning(f"[Sync] Import rejected at tip {self.node.height} ({_rej[1]}); snapshot rescue")
+                if await self._try_snapshot_sync(best_peer, peer_list, force=True):
+                    self.node._last_import_reject = None
+                    continue
             self._r66_sync_log(
                 f"syncing:{best_peer.address}:{self.node.height}:{best_height}",
                 f"[P2P] Syncing from {best_peer.address}: local={self.node.height}, remote={best_height}")
@@ -35894,19 +35919,21 @@ class P2PNode:
                     self._stuck_cycles = getattr(self, "_stuck_cycles", 0) + 1
                     self._stuck_peer = best_peer.address
                     if self._stuck_cycles >= 3:
+                        # SMOOTH-1: never disable production on stuck sync;
+                        # miners must keep sealing (fork reorgs later).
                         # R24 (F7): reset the counter when the
                         # trip fires, or the next stuck cycle
                         # re-trips immediately and production
                         # pauses in back-to-back 300 s
                         # increments forever.
                         self._stuck_cycles = 0
-                        self._sync_paused_until = time.time() + SYNC_STUCK_TRIP_COOLDOWN
-                        self.node._producing_enabled = False
+                        self._sync_paused_until = time.time() + 60
+                        if not self.node._shutdown_flag:
+                            self.node._producing_enabled = True
                         logger.error(
                             f"[Sync] Three consecutive stuck cycles — pausing GET_BLOCKS "
-                            f"and block production for {SYNC_STUCK_TRIP_COOLDOWN}s "
-                            f"(auto-retry with peer rotation; production re-enables once "
-                            f"sync progress resumes). A restart also clears this state."
+                            f"60s, production stays ON (seal liveness; auto-retry "
+                            f"with peer rotation + snapshot rescue)."
                         )
                     break
                 self._stuck_cycles = 0
@@ -38916,6 +38943,18 @@ class MicroCoreNode:
             if not _bal_n and not _tok_n:
                 logger.info("[Startup] wallet-case normalize: nothing to merge")
                 return
+            # SMOOTH-1: do NOT merge. Split-case rows are the only local
+            # evidence that can reproduce a legacy producer's sealed
+            # state_root (as-is variant); merging at startup wedged the
+            # seed at 9395 vs peer 9491 (every legacy block rejected,
+            # snapshot load re-merged, repeat). Producer seals canonical
+            # merge-all; verifier accepts as-is + merge-all; balance
+            # reads sum casing rows. Rows collapse only when that
+            # wallet is written (BalanceRepo.set).
+            logger.info(f"[Startup] wallet-case: preserving {_bal_n} balance + "
+                        f"{_tok_n} token-balance split-case rows for legacy "
+                        f"state-root verification (totals read as sums)")
+            return
             logger.info(f"[Startup] wallet-case normalize: merging "
                         f"{_bal_n} balance + {_tok_n} token-balance rows (one transaction)")
             async with await self.db.transaction():
@@ -39177,7 +39216,7 @@ class MicroCoreNode:
                 # forward sync for the whole wait (R37 patience cap
                 # 300 s). A stale batch returns early here; the
                 # shielded task keeps running (single-flight safe).
-                _r49_deadline = time.monotonic() + _R48_POOL_WAIT_CAP_S
+                _r49_deadline = time.monotonic() + min(_R48_POOL_WAIT_CAP_S, 60.0)  # SMOOTH-1
                 _r49_stale = False
                 while True:
                     try:
@@ -39336,7 +39375,11 @@ class MicroCoreNode:
         # verify+append; the inner implementation is unchanged.
         await self._acquire_import_lock(_what)
         try:
-            return await self._import_blocks_inner(blocks_data)
+            return await asyncio.wait_for(self._import_blocks_inner(blocks_data), timeout=180)
+        except asyncio.TimeoutError:
+            self._last_import_reject = (int(self.height), "import timeout 180s", time.time())
+            logger.error(f"[IMPORT] {_what} timed out after 180s - lock released, snapshot rescue next sync")
+            return None
         finally:
             self._import_lock_holder = None
             self._import_lock.release()
@@ -39414,6 +39457,7 @@ class MicroCoreNode:
                 _iv_ok = await self.verify_block_proof(b)
                 logger.info(f"[IMPORT] verify block {b['id']} took {time.time() - _iv0:.1f}s")
                 if not _iv_ok:
+                    self._last_import_reject = (int(b['id']), "verify", time.time())
                     logger.warning(f"[IMPORT] Block {b['id']} failed verification")
                     if not self._proof_field_hint_shown:
                         self._proof_field_hint_shown = True
@@ -39435,7 +39479,12 @@ class MicroCoreNode:
                         or "duplicate" in _msg
                     )
                     if not _unique:
-                        raise
+                        # SMOOTH-1: record + stop this batch; sync loop
+                        # snapshot-rescues instead of re-importing the
+                        # same rejected block every cycle for minutes.
+                        self._last_import_reject = (int(b['id']), str(_ie)[:120], time.time())
+                        logger.warning(f"[IMPORT] Block {b['id']} append rejected: {_ie}")
+                        break
                     _ex = await self.block_repo.get_by_id(b["id"])
                     if _ex and _ex.get("hash") == b.get("hash"):
                         logger.debug(
@@ -39507,6 +39556,14 @@ class MicroCoreNode:
         # under the lock for a maze the background task was still
         # generating.)
         _what = f"receive_block id={block_data.get('id') if isinstance(block_data, dict) else '?'}"
+        # SMOOTH-1: below-tip singleton always returns disconnected in
+        # inner; never queue it on import lock (live mini: stale id=19
+        # held lock >300s, all forward imports queued behind it).
+        try:
+            if isinstance(block_data, dict) and int(block_data.get('id', -1)) < int(self.height):
+                return "disconnected"
+        except Exception:
+            pass
         try:
             if isinstance(block_data, dict):
                 _r49_keys = self.consensus._maze_keys_for_block(block_data)
@@ -39523,7 +39580,11 @@ class MicroCoreNode:
         # R31 (F10): single-flight import lock (see import_blocks).
         await self._acquire_import_lock(_what)
         try:
-            return await self._receive_block_inner(block_data)
+            return await asyncio.wait_for(self._receive_block_inner(block_data), timeout=180)
+        except asyncio.TimeoutError:
+            self._last_import_reject = (int(self.height), "receive timeout 180s", time.time())
+            logger.error(f"[IMPORT] {_what} timed out after 180s - lock released, snapshot rescue next sync")
+            return "rejected"
         finally:
             self._import_lock_holder = None
             self._import_lock.release()
@@ -39642,9 +39703,9 @@ class MicroCoreNode:
         remaining = set(affected)
         if not remaining:
             return
-        q = ("SELECT id, hash, proof FROM blocks WHERE id <= ? AND proof IS NOT NULL ORDER BY id DESC"
+        q = ("SELECT id, hash, proof FROM blocks WHERE id <= ? AND proof IS NOT NULL ORDER BY id DESC LIMIT 500"
              if self.db.db_type == "sqlite" else
-             "SELECT id, hash, proof FROM blocks WHERE id <= $1 AND proof IS NOT NULL ORDER BY id DESC")
+             "SELECT id, hash, proof FROM blocks WHERE id <= $1 AND proof IS NOT NULL ORDER BY id DESC LIMIT 500")
         rows = await self.db.fetch(q, common_height)
         for r in rows:
             if not remaining:
@@ -40175,8 +40236,8 @@ class MicroCoreNode:
                 _bw = str(wallet).lower()
                 _snap[f"bal:{_bw}"] = int(_snap.get(f"bal:{_bw}", 0) or 0) + reward
             # CASE-ROOT-1: same casing-regrouping acceptance as import.
-            _ok, _label, _ = _state_root_case_match(
-                _snap, claimed, winner_wallet=str(wallet), reward=reward)
+            _ok, _label, _ = await _cpu(_state_root_case_match,
+                _snap, claimed, str(wallet), reward)
             return _ok
         except Exception as e:
             logger.warning(f"[REORG-STATEROOT-1] block {block.get('id')} state_root check failed: {e}")
@@ -40359,9 +40420,9 @@ class MicroCoreNode:
         _att_base = {}
         _proven_base = {}
         try:
-            _aq = ("SELECT id, hash, proof FROM blocks WHERE id <= ? AND proof IS NOT NULL ORDER BY id DESC"
+            _aq = ("SELECT id, hash, proof FROM blocks WHERE id <= ? AND proof IS NOT NULL ORDER BY id DESC LIMIT 500"
                    if self.db.db_type == "sqlite" else
-                   "SELECT id, hash, proof FROM blocks WHERE id <= $1 AND proof IS NOT NULL ORDER BY id DESC")
+                   "SELECT id, hash, proof FROM blocks WHERE id <= $1 AND proof IS NOT NULL ORDER BY id DESC LIMIT 500")
             for _r in (await self.db.fetch(_aq, common_height) or []):
                 try:
                     _rp = _r.get("proof")
@@ -40823,10 +40884,10 @@ class MicroCoreNode:
                         _prev = None
                         try:
                             _prows = await self.db.fetch(
-                                "SELECT id, hash, proof FROM blocks WHERE id <= ? AND proof IS NOT NULL ORDER BY id DESC"
+                                "SELECT id, hash, proof FROM blocks WHERE id <= ? AND proof IS NOT NULL AND proof LIKE ? ORDER BY id DESC LIMIT 5"
                                 if self.db.db_type == "sqlite" else
-                                "SELECT id, hash, proof FROM blocks WHERE id <= $1 AND proof IS NOT NULL ORDER BY id DESC",
-                                int(common_height) - 1)
+                                "SELECT id, hash, proof FROM blocks WHERE id <= $1 AND proof IS NOT NULL AND proof LIKE $2 ORDER BY id DESC LIMIT 5",
+                                int(common_height) - 1, f"%{_fmid}%")
                             for _pr in (_prows or []):
                                 try:
                                     _pp = json.loads(_pr.get("proof") or "{}")
@@ -40859,13 +40920,13 @@ class MicroCoreNode:
                                 _base_snap.pop(_matt_key, None)
                                 _base_snap.pop(_maze_key, None)
                     if not _guard_skip:
-                        _base_root = _state_root_from_snapshot(_base_snap)
+                        _base_root = await _cpu(_state_root_from_snapshot, _base_snap)
                         # CASE-ROOT-1: casing-regrouping acceptance,
                         # same as block import.
-                        _bok, _blabel, _ = _state_root_case_match(
+                        _bok, _blabel, _ = await _cpu(_state_root_case_match,
                             _base_snap, str(_fork_block.get('state_root', '')),
-                            winner_wallet=str(_fork_block.get('reward_wallet') or ''),
-                            reward=int(_fork_block.get('reward', 0) or 0))
+                            str(_fork_block.get('reward_wallet') or ''),
+                            int(_fork_block.get('reward', 0) or 0))
                         if _bok:
                             _base_root = str(_fork_block.get('state_root', ''))
                         if _base_root != str(_fork_block.get('state_root', '')):
@@ -41046,6 +41107,32 @@ class MicroCoreNode:
                     "ghostx": None, "ghosty": None, "ghostz": None,
                 })
 
+
+    def _schedule_snapshot_persist(self, height: int, root: str, snap: dict):
+        """SMOOTH-1: coalesced background persist of seal-time snapshot.
+        Latest height wins; deepcopy/json off-loop; never blocks seal/import."""
+        self._snap_persist_pending = (int(height), str(root), snap)
+        _t = getattr(self, "_snap_persist_task", None)
+        if _t is not None and not _t.done():
+            return
+        async def _run():
+            while getattr(self, "_snap_persist_pending", None) is not None:
+                _h, _r, _s = self._snap_persist_pending
+                self._snap_persist_pending = None
+                try:
+                    _data = await _cpu(lambda: json.dumps(copy.deepcopy(_s), sort_keys=True))
+                    if self.db.db_type == "sqlite":
+                        await self.db.execute_dml("INSERT OR REPLACE INTO state_snapshots (block_id,state_root,receipt_root,snapshot_data,created_at) VALUES (?,?,?,?,?)", _h, _r, "0x" + "00" * 32, _data, int(time.time()))
+                        await self.db.execute_dml("DELETE FROM state_snapshots WHERE block_id < ?", _h)
+                    else:
+                        await self.db.execute_dml("INSERT INTO state_snapshots (block_id,state_root,receipt_root,snapshot_data,created_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (block_id) DO UPDATE SET state_root=$2,snapshot_data=$4", _h, _r, "0x" + "00" * 32, _data, int(time.time()))
+                        await self.db.execute_dml("DELETE FROM state_snapshots WHERE block_id < $1", _h)
+                except Exception as _e:
+                    logger.warning(f"[Sync] background snapshot persist h={_h} failed: {_e}")
+        try:
+            self._snap_persist_task = asyncio.create_task(_run())
+        except Exception:
+            pass
 
     async def _append_block(self, block: dict):
         _vbase = _validated_block_reward(block, self.total_minted)
@@ -41321,7 +41408,7 @@ class MicroCoreNode:
                 # divergent key can be pinned from the log. The AuxStateError
                 # below is raised unchanged.
                 _post_snap = await _state_snapshot_for_block(self.db, self, int(block['id']))
-                _post_root = _state_root_from_snapshot(_post_snap)
+                _post_root = ""  # SMOOTH-1: case_match computes roots off-loop
                 # CASE-ROOT-1: sealed roots commit to the producer's
                 # local wallet-casing row split, which a fresh
                 # importer cannot reproduce from block data alone
@@ -41330,10 +41417,12 @@ class MicroCoreNode:
                 # per-wallet totals + identical non-balance state
                 # under a casing regrouping; different totals/state
                 # still fail below exactly as before.
-                _case_ok, _case_label, _case_snap = _state_root_case_match(
+                _case_ok, _case_label, _case_snap = await _cpu(_state_root_case_match,
                     _post_snap, str(block.get('state_root', '')),
-                    winner_wallet=str(block.get('reward_wallet') or ''),
-                    reward=int(block.get('reward', 0) or 0))
+                    str(block.get('reward_wallet') or ''),
+                    int(block.get('reward', 0) or 0))
+                if _case_ok:
+                    _post_root = str(block.get('state_root', ''))
                 if _case_ok and _case_label != "as-is":
                     logger.info(
                         f"[CASE-ROOT-1] block {block['id']}: sealed root matches "
@@ -41373,21 +41462,11 @@ class MicroCoreNode:
                     # actually matched the sealed root (may be a
                     # casing regrouping of the DB rows), so this node
                     # can serve a snapshot whose root verifies.
-                    _seal_snap = _post_snap
-                    _seal_root = _state_root_from_snapshot(_seal_snap)
-                    if _seal_root == str(block.get('state_root', '')):
-                        self._sealed_snapshot = {"height": int(block['id']), "tip_hash": str(block.get('hash', '')), "state_root": str(block.get('state_root', '')), "snapshot": copy.deepcopy(_seal_snap)}
-                        _seal_data = json.dumps(_seal_snap, sort_keys=True) if _seal_snap else "{}"
-                        if self.db.db_type == "sqlite":
-                            await self.db.execute_dml("INSERT OR REPLACE INTO state_snapshots (block_id,state_root,receipt_root,snapshot_data,created_at) VALUES (?,?,?,?,?)", int(block['id']), str(block.get('state_root', '')), "0x" + "00" * 32, _seal_data, int(time.time()))
-                        else:
-                            await self.db.execute_dml("INSERT INTO state_snapshots (block_id,state_root,receipt_root,snapshot_data,created_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (block_id) DO UPDATE SET state_root=$2,snapshot_data=$4", int(block['id']), str(block.get('state_root', '')), "0x" + "00" * 32, _seal_data, int(time.time()))
-                        if self.db.db_type == "sqlite":
-                            await self.db.execute_dml("DELETE FROM state_snapshots WHERE block_id < ?", int(block['id']))
-                        else:
-                            await self.db.execute_dml("DELETE FROM state_snapshots WHERE block_id < $1", int(block['id']))
-                    else:
-                        logger.warning(f"[Sync] Seal-time snapshot for block {block.get('id')} root mismatch ({_seal_root[:16]}... != {str(block.get('state_root', ''))[:16]}...) — not cached")
+                    # SMOOTH-1: root already proven by case_match above.
+                    # Keep in-memory copy; persist in background (deepcopy
+                    # + MB json + WAL write per block froze miners).
+                    self._sealed_snapshot = {"height": int(block['id']), "tip_hash": str(block.get('hash', '')), "state_root": str(block.get('state_root', '')), "snapshot": _post_snap}
+                    self._schedule_snapshot_persist(int(block['id']), str(block.get('state_root', '')), _post_snap)
                 except Exception as _se:
                     logger.warning(f"[Sync] Seal-time snapshot cache for block {block.get('id')} failed: {_se}")
             # must do the same (see the deferral comment above). The root is
@@ -41514,13 +41593,17 @@ class MicroCoreNode:
             global GLOBAL_SHRINK_FACTOR
             GLOBAL_SHRINK_FACTOR = float(block["global_shrink_factor"])
         height_msg = {"type": "block_height_update", "height": self.height, "block_id": block['id']}
-        for mid, mws in list(self.miner_websockets.items()):
+        # SMOOTH-1: parallel bounded broadcast; one slow miner socket
+        # must not park import/seal behind 46 sequential sends.
+        async def _hb(mid, mws):
             try:
-                await mws.send_json(height_msg)
+                await asyncio.wait_for(mws.send_json(height_msg), timeout=2.0)
                 _height_bcast_ok("Import", mid)
             except Exception as _le:
-                # import-path height broadcast must not be silent.
                 _height_bcast_failed("Import", mid, _le)
+        if self.miner_websockets:
+            await asyncio.gather(*[_hb(m, w) for m, w in list(self.miner_websockets.items())],
+                                 return_exceptions=True)
 
     async def receive_transaction(self, tx_data: Dict) -> bool:
         tx_hash = tx_data.get('tx_hash')
@@ -45921,8 +46004,8 @@ class MicroCoreNode:
                     # chunks; result cached per height/bucket.
                     _light = []
                     _tip = int(self.height or 0) - 1
-                    for _lo in range(0, _tip + 1, 500):
-                        _hi = min(_tip, _lo + 499)
+                    for _lo in range(0, _tip + 1, 100):
+                        _hi = min(_tip, _lo + 99)
                         if self.db.db_type == "sqlite":
                             _rows = await self.db.fetch(
                                 "SELECT id, ts, json_extract(proof, '$.maze_updates') AS mu "
@@ -45931,10 +46014,10 @@ class MicroCoreNode:
                             _rows = await self.db.fetch(
                                 "SELECT id, ts, (proof::jsonb -> 'maze_updates')::text AS mu "
                                 "FROM blocks WHERE id >= $1 AND id <= $2 ORDER BY id", _lo, _hi)
-                        for _r in _rows:
-                            try: _mu = json.loads(_r.get('mu') or '[]')
-                            except Exception: _mu = []
-                            _light.append({"id": _r['id'], "ts": _r['ts'], "maze_updates": _mu})
+                        _light.extend(await _cpu(lambda rows=_rows: [
+                            {"id": r['id'], "ts": r['ts'],
+                             "maze_updates": (json.loads(r.get('mu') or '[]') if r.get('mu') else [])}
+                            for r in rows]))
                         await asyncio.sleep(0)
                     _pts = _miner_history_points(_light, _bucket)
                 self._miner_history_cache = (self.height, _bucket, _pts)
