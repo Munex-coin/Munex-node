@@ -36234,6 +36234,9 @@ class MicroCoreNode:
         self._gc_reg_waiting = 0
         self._gc_reg_max_waiting = 0
         self.health_checker = HealthChecker()
+        self._hw_state = None
+        self._health_watchdog_task = None
+        self._health_watchdog_thread = None
         self._start_time = time.time()
         self._sign_timeout_total = 0
         self.mempool = Mempool()
@@ -43146,6 +43149,234 @@ class MicroCoreNode:
         await self.node_repo.create(node)
         logger.info(f"{GREEN}[SELF NODE]{RESET} Registered node ID: {node_id[:16]}...")
 
+
+    # HEALTH-WATCHDOG-1: graduated self-heal. Existing seal watchdog
+    # only arms maze heal; loop watchdogs only log. This watches the
+    # whole node: loop lag, height stuck while peer ahead, health
+    # false, active-miner collapse, sync no-progress. Actions escalate
+    # reconnect -> snapshot rescue -> executor restart -> restart
+    # marker (process restart only when operator opted in, so a node
+    # with no supervisor is never killed into permanent downtime).
+    def _hw_cfg(self, key, default):
+        try:
+            return type(default)((self.config.get('node') or {}).get(key, default))
+        except Exception:
+            return default
+
+    def _hw(self):
+        st = getattr(self, '_hw_state', None)
+        if st is None:
+            now = time.monotonic()
+            st = self._hw_state = {
+                'last_height': int(getattr(self, 'height', 0) or 0),
+                'last_advance': now, 'heartbeat': now, 'started': now,
+                'peak_miners': 0, 'peak_at': now, 'level': 0,
+                'last_action': 0.0, 'reasons': [], 'loop_lag': 0.0,
+                'peer_height': 0, 'stuck_s': 0.0, 'actions': 0,
+                'thread_alert_at': 0.0, 'snapshot_task': None,
+            }
+        return st
+
+    def _hw_snapshot(self, loop_lag=0.0):
+        peers = []
+        try:
+            peers = list(self.p2p.peers.values()) if getattr(self, 'p2p', None) else []
+        except Exception:
+            peers = []
+        peer_h = 0
+        for peer in peers:
+            try:
+                peer_h = max(peer_h, int(getattr(peer, 'height', 0) or 0))
+            except Exception:
+                pass
+        status = {}
+        try:
+            status = self.health_checker.get_status()
+        except Exception:
+            pass
+        return {
+            'height': int(getattr(self, 'height', 0) or 0),
+            'peer_height': peer_h, 'peers': len(peers),
+            'active_miners': len(getattr(self, 'miner_websockets', {}) or {}),
+            'healthy': bool(status.get('healthy', False)),
+            'last_block_age': float(status.get('last_block_age', 0) or 0),
+            'loop_lag': float(loop_lag or 0.0),
+            'producing': bool(getattr(self, '_producing_enabled', False)),
+        }
+
+    def _hw_evaluate(self, snap, now=None):
+        st = self._hw(); now = time.monotonic() if now is None else float(now)
+        st['heartbeat'] = now; st['loop_lag'] = snap['loop_lag']
+        st['peer_height'] = snap['peer_height']
+        if snap['height'] != st['last_height']:
+            if snap['height'] > st['last_height']:
+                st['level'] = 0
+            st['last_height'] = snap['height']; st['last_advance'] = now
+        stuck = max(0.0, now - st['last_advance']); st['stuck_s'] = stuck
+        if snap['active_miners'] >= st['peak_miners'] or now - st['peak_at'] > 600:
+            st['peak_miners'] = snap['active_miners']; st['peak_at'] = now
+        ahead = snap['peer_height'] - snap['height']
+        reasons = []
+        if snap['loop_lag'] > self._hw_cfg('health_watchdog_loop_lag_s', 20.0):
+            reasons.append(f"loop_lag={snap['loop_lag']:.1f}s")
+        if ahead >= 3 and stuck >= self._hw_cfg('health_watchdog_sync_stuck_s', 120.0):
+            reasons.append(f"sync_no_progress height={snap['height']} peer={snap['peer_height']} stuck={stuck:.0f}s")
+        if snap['producing'] and stuck >= self._hw_cfg('health_watchdog_stuck_s', 180.0) and (snap['active_miners'] > 0 or ahead > 0):
+            reasons.append(f"height_stuck={snap['height']} stuck={stuck:.0f}s miners={snap['active_miners']} peer={snap['peer_height']}")
+        if (not snap['healthy']) and snap['last_block_age'] >= 300 and stuck >= 180 and (snap['active_miners'] > 0 or ahead > 0):
+            reasons.append(f"health_false last_block_age={snap['last_block_age']:.0f}s")
+        peak = st['peak_miners']
+        if peak >= 20 and snap['active_miners'] <= peak // 2 and peak - snap['active_miners'] >= 10 and stuck >= 60:
+            reasons.append(f"miner_drop peak={peak} active={snap['active_miners']}")
+        st['reasons'] = reasons
+        return reasons
+
+    def _hw_marker_path(self):
+        return os.environ.get('MCX_HEALTH_WATCHDOG_MARKER') or os.path.join(os.getcwd(), 'health_watchdog_restart.json')
+
+    def _hw_write_marker(self, reason, action):
+        path = self._hw_marker_path(); now = time.time(); count = 1
+        try:
+            old = json.loads(open(path).read())
+            if now - float(old.get('ts', 0)) < 3600:
+                count = int(old.get('count_1h', 0)) + 1
+        except Exception:
+            pass
+        data = {'ts': now, 'reason': str(reason), 'action': str(action),
+                'height': int(getattr(self, 'height', 0) or 0), 'count_1h': count,
+                'supervisor': 'restart node.py with same folder/config/DB/genesis/wallet; delete nothing'}
+        try:
+            tmp = path + '.tmp'
+            with open(tmp, 'w') as f:
+                json.dump(data, f)
+            os.replace(tmp, path)
+        except Exception as e:
+            logger.warning(f"[HEALTH-WATCHDOG] marker write failed: {e}")
+        return data
+
+    def _hw_restart_opted_in(self):
+        if os.environ.get('MCX_HEALTH_WATCHDOG_RESTART') == '1':
+            return True
+        try:
+            return bool((self.config.get('node') or {}).get('health_watchdog_restart', False))
+        except Exception:
+            return False
+
+    async def _hw_act(self, level, reasons, snap):
+        st = self._hw(); st['actions'] += 1
+        cooldown = self._hw_cfg('health_watchdog_cooldown_s', 120.0)
+        logger.warning(f"[HEALTH-WATCHDOG] level={level} action={['','reconnect_peers_miners','snapshot_rescue','executor_restart','restart_marker'][level]} reasons={'; '.join(reasons)} height={snap['height']} peer={snap['peer_height']} miners={snap['active_miners']} cooldown={cooldown:.0f}s")
+        if level == 1:
+            p2p = getattr(self, 'p2p', None)
+            if p2p is not None:
+                for addr in list(getattr(p2p, 'bootstrap_nodes', []) or []):
+                    try:
+                        p2p._dial_backoff.pop(addr, None)
+                    except Exception:
+                        pass
+                    try:
+                        p2p._track_task(asyncio.create_task(p2p._connect_to_peer(addr)))
+                    except Exception:
+                        pass
+                try:
+                    asyncio.create_task(p2p.sync_with_peers())
+                except Exception:
+                    pass
+            msg = {'type': 'block_height_update', 'height': snap['height'],
+                   'block_id': max(0, snap['height'] - 1)}
+            async def _ping(ws):
+                try:
+                    await asyncio.wait_for(ws.send_json(msg), timeout=2.0)
+                except Exception:
+                    pass
+            if self.miner_websockets:
+                await asyncio.gather(*[_ping(w) for w in list(self.miner_websockets.values())],
+                                     return_exceptions=True)
+        elif level == 2:
+            p2p = getattr(self, 'p2p', None)
+            peers = []
+            try:
+                peers = p2p._alive_peers(list(p2p.peers.values())) if p2p else []
+            except Exception:
+                peers = list(p2p.peers.values()) if p2p else []
+            peers = [p for p in peers if int(getattr(p, 'height', 0) or 0) > snap['height']]
+            if p2p is not None and peers:
+                best = max(peers, key=lambda p: int(getattr(p, 'height', 0) or 0))
+                if st.get('snapshot_task') is None or st['snapshot_task'].done():
+                    st['snapshot_task'] = asyncio.create_task(
+                        p2p._try_snapshot_sync(best, peers, force=True))
+            elif p2p is not None:
+                asyncio.create_task(p2p.sync_with_peers())
+        elif level == 3:
+            try:
+                old = getattr(self.consensus, '_move_executor', None)
+                self.consensus._move_executor = ThreadPoolExecutor(
+                    max_workers=16, thread_name_prefix='move')
+                if old is not None:
+                    old.shutdown(wait=False, cancel_futures=True)
+            except Exception as e:
+                logger.warning(f"[HEALTH-WATCHDOG] move executor restart failed: {e}")
+            try:
+                loop = asyncio.get_running_loop()
+                loop.set_default_executor(ThreadPoolExecutor(
+                    max_workers=8, thread_name_prefix='node-io'))
+            except Exception as e:
+                logger.warning(f"[HEALTH-WATCHDOG] default executor restart failed: {e}")
+        elif level >= 4:
+            marker = self._hw_write_marker('; '.join(reasons), 'restart_marker')
+            if self._hw_restart_opted_in() and marker['count_1h'] <= 3:
+                logger.error("[HEALTH-WATCHDOG] restart opted in; exec same argv, data untouched")
+                for h in logging.getLogger().handlers:
+                    try: h.flush()
+                    except Exception: pass
+                os.execv(sys.executable, [sys.executable] + sys.argv)
+            logger.error("[HEALTH-WATCHDOG] supervisor restart requested via marker; "
+                         "restart node.py same folder/config/DB/genesis/wallet, delete nothing; "
+                         f"restarts_1h={marker['count_1h']} max=3")
+
+    async def _health_watchdog_loop(self):
+        st = self._hw(); last = time.monotonic()
+        while not getattr(self, '_shutdown_flag', False):
+            await asyncio.sleep(5.0)
+            now = time.monotonic(); lag = max(0.0, now - last - 5.0); last = now
+            try:
+                snap = self._hw_snapshot(loop_lag=lag)
+                reasons = self._hw_evaluate(snap, now)
+                if not reasons:
+                    continue
+                cooldown = self._hw_cfg('health_watchdog_cooldown_s', 120.0)
+                if now - st['last_action'] < cooldown:
+                    continue
+                only_drop = all(r.startswith('miner_drop') for r in reasons)
+                level = 1 if only_drop else min(4, int(st['level']) + 1)
+                st['level'] = level; st['last_action'] = now
+                await self._hw_act(level, reasons, snap)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(f"[HEALTH-WATCHDOG] error: {e}")
+
+    def _health_watchdog_thread_main(self):
+        # External thread: a frozen event loop cannot run the async
+        # watchdog or answer /health. This only logs + writes marker;
+        # exit(75) for a supervisor only when restart was opted in.
+        st = self._hw()
+        while not getattr(self, '_shutdown_flag', False):
+            time.sleep(5.0)
+            try:
+                now = time.monotonic()
+                if now - st['started'] < 180:
+                    continue
+                age = now - st['heartbeat']
+                if age > self._hw_cfg('health_watchdog_loop_frozen_s', 120.0) and now - st['thread_alert_at'] >= 600:
+                    st['thread_alert_at'] = now
+                    marker = self._hw_write_marker(f'loop_frozen heartbeat_age={age:.0f}s', 'loop_frozen_marker')
+                    logger.error(f"[HEALTH-WATCHDOG] level=4 action=loop_frozen_marker heartbeat_age={age:.0f}s height={getattr(self,'height',0)} restarts_1h={marker['count_1h']} max=3")
+                    if self._hw_restart_opted_in() and marker['count_1h'] <= 3:
+                        os._exit(75)
+            except Exception:
+                pass
+
     async def shutdown(self):
         if self._shutdown_flag:
             return
@@ -43157,7 +43388,7 @@ class MicroCoreNode:
         # the Section 9.4 shutdown tail: "[Node] Shutting down..." must be
         _early: list = [getattr(self, n, None) for n in
                         ('_production_task', '_node_cleanup_task',
-                         '_automation_task')]
+                          '_automation_task', '_health_watchdog_task')]
         if self.p2p:
             _early += list(getattr(self.p2p, '_bg_tasks', []))
             _early += list(self.p2p._conn_tasks)
@@ -44195,6 +44426,7 @@ class MicroCoreNode:
                 "circulating_supply": (self.total_minted - self.burned_total) // SUBS,
                 "version": VERSION,
                 "healthy": self.health_checker.get_status().get("healthy", False),
+                "watchdog": {"level": self._hw()["level"], "reasons": self._hw()["reasons"], "stuck_s": round(self._hw()["stuck_s"], 1), "peer_height": self._hw()["peer_height"], "loop_lag_s": round(self._hw()["loop_lag"], 2)},
             }
             return web.json_response(stats)
 
@@ -44216,6 +44448,7 @@ class MicroCoreNode:
                 "errors": status.get("errors", 0),
                 "uptime_seconds": int(time.time() - self._start_time),
                 "producing": bool(self._producing_enabled),
+                "watchdog": {"level": self._hw()["level"], "reasons": self._hw()["reasons"], "stuck_s": round(self._hw()["stuck_s"], 1), "peer_height": self._hw()["peer_height"], "loop_lag_s": round(self._hw()["loop_lag"], 2)},
             }
             return web.json_response(body, status=200 if healthy else 503)
 
@@ -46617,6 +46850,11 @@ class MicroCoreNode:
         if not _chain_ready:
             logger.warning("[Genesis] Block production paused until chain sync establishes state.")
         self._production_task = asyncio.create_task(self.consensus.production_loop())
+        self._hw()['started'] = time.monotonic(); self._hw()['heartbeat'] = time.monotonic()
+        self._health_watchdog_task = asyncio.create_task(self._health_watchdog_loop())
+        self._health_watchdog_thread = threading.Thread(target=self._health_watchdog_thread_main, name='health-watchdog', daemon=True)
+        self._health_watchdog_thread.start()
+        logger.info('[HEALTH-WATCHDOG] armed: reconnect -> snapshot -> executor -> restart marker (process restart opt-in node.health_watchdog_restart / MCX_HEALTH_WATCHDOG_RESTART=1)')
         self._node_cleanup_task = asyncio.create_task(self._cleanup_loop())
         self._automation_task = asyncio.create_task(self._automation_loop())
         # V10: the embedded miner was removed — nodes cannot be miners.
