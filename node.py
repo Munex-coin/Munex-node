@@ -7655,7 +7655,14 @@ class MinerMazeRepo:
         # id it sent.
         rows = await self.get_by_miner_id(miner_id)
         if rows:
-            return dict(rows[0])
+            # SIG-FLOOD-1: a miner can carry stale rows from an old
+            # maze; rows[0] unordered picked one and every move then
+            # verified against its growthcount/nonce (SIG FAIL loop).
+            for _r in rows:
+                if str(_r.get('maze_id') or '') == str(maze_id):
+                    return dict(_r)
+            return dict(max(rows, key=lambda r: (int(r.get('movenonce') or 0),
+                                                 int(r.get('updatedat') or 0))))
         row = await self.get_by_maze_id(maze_id)
         return dict(row) if row else None
 
@@ -26449,7 +26456,13 @@ class PoSWConsensus:
             if move_nonce is not None and move_nonce != expected_nonce:
                 # R31: count -1 desyncs explicitly (got == expected-1).
                 if move_nonce == expected_nonce - 1:
-                    logger.warning(f"[DESYNC] -1 nonce mismatch: miner {miner_id[:16]} expected {expected_nonce}, got {move_nonce}")
+                    _dn = time.monotonic()
+                    _dl = getattr(self, '_desync_log', None)
+                    if _dl is None:
+                        _dl = self._desync_log = {}
+                    if _dn - _dl.get(miner_id, 0.0) >= 60.0:
+                        _dl[miner_id] = _dn
+                        logger.warning(f"[DESYNC] -1 nonce mismatch: miner {miner_id[:16]} expected {expected_nonce}, got {move_nonce} (repeats suppressed 60s)")
                 return False, f"Nonce mismatch: expected {expected_nonce}, got {move_nonce}", {}
             move_nonce = expected_nonce
 
@@ -26459,10 +26472,42 @@ class PoSWConsensus:
             auth_msg = self._move_auth_bytes(
                 miner_id, maze_id,
                 row["growthcount"], move_nonce, direction)
-            if not verify_signature_bytes(miner['pub'], auth_msg, signature):
-                logger.warning(f"[SIG FAIL] minerid={miner_id} mazeid={row.get('maze_id')} growthcount={row['growthcount']} movenonce={move_nonce} dir={direction} chainid={CHAIN_ID}")
-                logger.warning(f"[SIG FAIL] pub={miner['pub']} sig={signature[:32]}... auth_msg={auth_msg}")
-                return False, "Invalid signature", {}
+            # SIG-FLOOD-1: stock PC miner signs moves with the wallet
+            # key; multi-worker miners sign with their per-worker maze
+            # key (block_signing_pub == maze_id pub, bound at register
+            # by miner_id derivation). Accept either bound key; an
+            # unbound key still fails. Log 19k fails/16min all shared
+            # one wallet pub across 16 maze keys.
+            _auth_pubs = []
+            for _pk in (miner.get('pub'), miner.get('block_signing_pub'),
+                        row.get('maze_id'), maze_id):
+                if _pk and str(_pk) not in _auth_pubs:
+                    _auth_pubs.append(str(_pk))
+            if not any(verify_signature_bytes(_pk, auth_msg, signature)
+                       for _pk in _auth_pubs):
+                _now = time.monotonic()
+                _sf = getattr(self, '_sig_fail_log', None)
+                if _sf is None:
+                    _sf = self._sig_fail_log = {}
+                _ent = _sf.get(miner_id)
+                if _ent is None or _now - _ent[0] >= 60.0:
+                    if _ent and _ent[1]:
+                        logger.warning(f"[SIG FAIL] {miner_id[:24]} {_ent[1]} repeat(s) suppressed in last 60s")
+                    _sf[miner_id] = [_now, 0]
+                    logger.warning(f"[SIG FAIL] minerid={miner_id} mazeid={str(row.get('maze_id'))[:18]}.. growthcount={row['growthcount']} movenonce={move_nonce} dir={direction} (resync state sent; repeats suppressed 60s)")
+                else:
+                    _ent[1] += 1
+                if len(_sf) > 512:
+                    for _k in [k for k, v in _sf.items() if _now - v[0] >= 60.0]:
+                        del _sf[_k]
+                return False, "Invalid signature", {
+                    "code": "sig_fail_resync",
+                    "position": [int(row["posx"]), int(row["posy"]), int(row["posz"])],
+                    "size": int(row["size"]),
+                    "goal": [int(row["goalx"]), int(row["goaly"]), int(row["goalz"])],
+                    "movenonce": int(row["movenonce"]),
+                    "growthcount": int(row["growthcount"]),
+                }
 
             if maze_id in self._pending_pow:
                 seed, difficulty, ts = self._pending_pow[maze_id]
@@ -27493,7 +27538,8 @@ class PoSWConsensus:
         _r35_pool_new = getattr(self, "_maze_pool", None) is None
         _r35_t0 = time.monotonic()
         _r35_desc = [(k[1], k[0][:16]) for k in _keys]
-        logger.info(f"[R35] pre-warm start: {len(_keys)} key(s) sizes/seeds={_r35_desc} pool_new={_r35_pool_new}")
+        if len(_keys) > 4:
+            logger.info(f"[R35] pre-warm start: {len(_keys)} key(s) sizes/seeds={_r35_desc} pool_new={_r35_pool_new}")
         # R37 (F1): single-flight. Claim only the keys no other
         # pre-warm is already generating; the rest are in flight
         # and this call waits on their futures instead of
@@ -27700,7 +27746,8 @@ class PoSWConsensus:
                 logger.warning(f"[R66] pre-warm shared-future wait timed out after {_r66_cap:.0f}s for {len(_keys)} key(s) - proceeding, verify generates via _ensure_maze_cached")
         # R35 (N3): completion log (both the pool path and the
         # sequential-fallback path end here).
-        logger.info(f"[R35] pre-warm done: {len(_keys)} key(s) took {time.monotonic() - _r35_t0:.1f}s")
+        if len(_keys) > 4 or time.monotonic() - _r35_t0 > 2.0:
+            logger.info(f"[R35] pre-warm done: {len(_keys)} key(s) took {time.monotonic() - _r35_t0:.1f}s")
 
     def _prewarm_background(self, keys, urgent=False):
         """R37 (F1): start _prewarm_mazes as a background task.
@@ -33099,7 +33146,9 @@ class P2PNode:
                                     g_miner, g_local.get("maze_id") or g_miner,
                                     int(req.get("growthcount", g_local.get("growthcount", 0))),
                                     int(req["move_nonce"]), g_dir)
-                                if verify_signature_bytes(g_pub, g_auth, g_sig):
+                                if verify_signature_bytes(g_pub, g_auth, g_sig) or (
+                                        str(g_local.get("maze_id") or "").startswith("04")
+                                        and verify_signature_bytes(str(g_local["maze_id"]), g_auth, g_sig)):
                                     try:
                                         if int(g_snap.get("movenonce", -1)) >= int(g_local.get("movenonce", -1)):
                                             if (("maze_id" in g_snap and str(g_snap["maze_id"]) != str(g_local.get("maze_id")))
@@ -39246,7 +39295,7 @@ class MicroCoreNode:
             if self._r49_prewarm_in_flight == 0:
                 self._r49_prewarm_holder = None
 
-    async def _acquire_import_lock(self, what: str):
+    async def _acquire_import_lock(self, what: str, stale_below=None):
         """R35 (N3): acquire _import_lock, warning when the wait
         exceeds 2 s. Polls instead of wait_for: cancelling
         Lock.acquire() at the instant the lock is granted can leave
@@ -39257,13 +39306,19 @@ class MicroCoreNode:
         _t0 = time.monotonic()
         _warned = False
         while True:
+            if stale_below is not None:
+                try:
+                    if int(self.height) > int(stale_below):
+                        return False
+                except Exception:
+                    pass
             if not self._import_lock.locked():
                 await self._import_lock.acquire()
                 _dt = time.monotonic() - _t0
                 if _warned:
                     logger.info(f"[R35] acquired _import_lock for {what} after {_dt:.1f}s (holder was {self._import_lock_holder})")
                 self._import_lock_holder = what
-                return
+                return True
             if not _warned and time.monotonic() - _t0 > 2.0:
                 _warned = True
                 logger.warning(f"[R35] waiting >2s on _import_lock for {what} (holder={self._import_lock_holder})")
@@ -39578,8 +39633,12 @@ class MicroCoreNode:
         except Exception as _e:
             logger.warning(f"[R35] receive pre-warm failed ({_e}) — verify will generate in-process")
         # R31 (F10): single-flight import lock (see import_blocks).
-        await self._acquire_import_lock(_what)
+        _bid_q = int(block_data.get('id', -1)) if isinstance(block_data, dict) else -1
+        if not await self._acquire_import_lock(_what, stale_below=_bid_q):
+            return "disconnected"
         try:
+            if _bid_q < int(self.height):
+                return "disconnected"
             return await asyncio.wait_for(self._receive_block_inner(block_data), timeout=180)
         except asyncio.TimeoutError:
             self._last_import_reject = (int(self.height), "receive timeout 180s", time.time())
