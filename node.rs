@@ -2902,7 +2902,17 @@ pub struct ConsensusEngine {
     // JSON, valid only for the block_id recorded (prior/local-row
     // inputs can differ at another height). Repreps of the same
     // parent stop re-verifying the same invalid catches.
-    proof_verify_fail_cache: Mutex<HashMap<String, u64>>,
+    proof_verify_fail_cache: Mutex<HashMap<String, String>>,
+    // P2P-WEDGE-1: proven-parent DB scan verdicts. Positive:
+    // (seed,dens,turb,src_block) reused while src < upto;
+    // negative keyed by exact upto in the key, so a later
+    // height always re-searches (no stale follower reject).
+    proven_parent_cache: Mutex<HashMap<String, Option<(String, i64, i64, i64)>>>,
+    // P2P-WEDGE-1: whole-block import reject verdicts keyed
+    // (id,claimed,computed,phash,local_tip_h,local_tip_hash).
+    // Same invalid block + same local tip short-circuits;
+    // any tip change (heal/snapshot/fork) re-evaluates.
+    import_reject_cache: Mutex<HashMap<String, String>>,
 
     maze_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pending_pow: Mutex<HashMap<String, PendingWallPow>>,
@@ -3062,6 +3072,8 @@ impl ConsensusEngine {
             proof_verify_cache: Mutex::new(HashSet::new()),
             root_verify_cache: Mutex::new(HashSet::new()),
             proof_verify_fail_cache: Mutex::new(HashMap::new()),
+            proven_parent_cache: Mutex::new(HashMap::new()),
+            import_reject_cache: Mutex::new(HashMap::new()),
             maze_locks: Mutex::new(HashMap::new()),
             pending_pow: Mutex::new(HashMap::new()),
             pending_maze_updates: Mutex::new(VecDeque::with_capacity(256)),
@@ -3088,6 +3100,10 @@ impl ConsensusEngine {
     }
 
     pub fn load_from_db(&self, genesis_hash_override: Option<&str>) -> Result<(), String> {
+        // P2P-WEDGE-1: branch/state may have changed under
+        // cached proven-parent positives + import rejects.
+        self.proven_parent_cache.lock().clear();
+        self.import_reject_cache.lock().clear();
         if let Some(gh) = genesis_hash_override.filter(|s| !s.is_empty()) {
             *self.genesis_hash.write() = gh.to_ascii_lowercase();
         } else if let Some(b0) = self.db.get_block_by_id(0)? {
@@ -3386,6 +3402,75 @@ impl ConsensusEngine {
         // valid-catch re-verify next round).
         *self.next_block_time.write() = unix_now_f64();
         self.note_producer_gate("watchdog_heal");
+    }
+    // P2P-WEDGE-1: bounded verdict caches evict a quarter
+    // instead of clear-all; clear-all at 16384 forced a cold
+    // 10-120s reprep (log mydcdjrm block16627 prep120171ms).
+    pub(crate) fn wedge_evict_quarter<K: Clone + std::hash::Hash + Eq, V>(m: &mut HashMap<K, V>) {
+        if m.len() > 16384 {
+            let drop_n = m.len() / 4;
+            let keys: Vec<K> = m.keys().take(drop_n).cloned().collect();
+            for k in keys { m.remove(&k); }
+        }
+    }
+    pub(crate) fn wedge_evict_quarter_set(m: &mut HashSet<String>) {
+        if m.len() > 16384 {
+            let drop_n = m.len() / 4;
+            let keys: Vec<String> = m.iter().take(drop_n).cloned().collect();
+            for k in keys { m.remove(&k); }
+        }
+    }
+    /// Exact-entry proof verdict, shared by valid_catch,
+    /// pending_quarantine and att_r71 stages. Key includes
+    /// label + block_id + exact entry JSON: the old
+    /// valid_catch key omitted density/pos/goal/roots (a
+    /// different entry could inherit a success) and att used
+    /// a different key, so the same proof verified twice.
+    pub fn verify_entry_cached(&self, block_id: u64, entry: &Value, label: &str) -> Result<(), String> {
+        let key = format!("wedge|{label}|{block_id}|{entry}");
+        if self.proof_verify_cache.lock().contains(&key) { return Ok(()); }
+        if let Some(e) = self.proof_verify_fail_cache.lock().get(&key) {
+            return Err(e.clone());
+        }
+        // maze_update is strictly stronger than
+        // attestation_proof for the same entry/block (extra
+        // growth/mut/parent-tie checks); reuse its success.
+        if label == "attestation_proof" {
+            let strong = format!("wedge|maze_update|{block_id}|{entry}");
+            if self.proof_verify_cache.lock().contains(&strong) { return Ok(()); }
+        }
+        match self.verify_maze_proof_entry(block_id, entry, label) {
+            Ok(()) => {
+                let mut g = self.proof_verify_cache.lock();
+                Self::wedge_evict_quarter_set(&mut g);
+                g.insert(key);
+                Ok(())
+            }
+            Err(e) => {
+                let mut g = self.proof_verify_fail_cache.lock();
+                Self::wedge_evict_quarter(&mut g);
+                g.insert(key, e.clone());
+                Err(e)
+            }
+        }
+    }
+    fn import_reject_key(&self, block: &Value) -> String {
+        format!("{}|{}|{}|{}|{}|{}",
+            block.get("id").and_then(Value::as_u64).unwrap_or(0),
+            block.get("hash").and_then(Value::as_str).unwrap_or(""),
+            calculate_block_hash_value(block),
+            block.get("phash").and_then(Value::as_str).unwrap_or(""),
+            self.height(), self.last_hash())
+    }
+    pub fn import_reject_cached(&self, block: &Value) -> Option<String> {
+        let key = self.import_reject_key(block);
+        self.import_reject_cache.lock().get(&key).cloned()
+    }
+    pub fn note_import_reject_block(&self, block: &Value, err: &str) {
+        let key = self.import_reject_key(block);
+        let mut g = self.import_reject_cache.lock();
+        Self::wedge_evict_quarter(&mut g);
+        g.insert(key, err.to_string());
     }
     /// ALL-CAUSES-2 failure exclusion cooldown (IMMEDIATE: 10s;
     /// mirrors Python
@@ -3754,17 +3839,41 @@ impl ConsensusEngine {
                 }
             }
         }
+        // P2P-WEDGE-1: proofs_like_root LIKE-scans up to 2000
+        // proof blobs under the single DB conn lock; the same
+        // stale-parent att proofs re-scanned every reprep.
+        // Positive verdicts are height-monotonic (src<upto
+        // rechecked); negatives are exact-upto only.
+        let pos_key = format!("pos|{}|{}|{}|{}", maze_id.to_ascii_lowercase(), miner_id, root, parent_size);
+        if let Some(Some(v)) = self.proven_parent_cache.lock().get(&pos_key) {
+            if v.3 >= 0 && (v.3 as u64) < upto_id {
+                return Some(v.clone());
+            }
+        }
+        let neg_key = format!("neg|{}|{}|{}|{}|{}", maze_id.to_ascii_lowercase(), miner_id, root, parent_size, upto_id);
+        if matches!(self.proven_parent_cache.lock().get(&neg_key), Some(None)) {
+            return None;
+        }
         for (bid, proof_raw) in self.db.proofs_like_root(&root, upto_id) {
             let Ok(proof) = serde_json::from_str::<Value>(&proof_raw) else { continue };
             for src in ["maze_updates", "attestation_proof"] {
                 if let Some(arr) = proof.get(src).and_then(Value::as_array) {
                     for e in arr.iter().rev() {
                         if let Some(p) = Self::proven_parent_entry(e, maze_id, miner_id, &root, parent_size) {
-                            return Some((p.0, p.1, p.2, bid));
+                            let v = (p.0, p.1, p.2, bid);
+                            let mut g = self.proven_parent_cache.lock();
+                            Self::wedge_evict_quarter(&mut g);
+                            g.insert(pos_key, Some(v.clone()));
+                            return Some(v);
                         }
                     }
                 }
             }
+        }
+        {
+            let mut g = self.proven_parent_cache.lock();
+            Self::wedge_evict_quarter(&mut g);
+            g.insert(neg_key, None);
         }
         None
     }
@@ -9518,7 +9627,7 @@ impl ConsensusEngine {
             // LOG6-3: validate with EXACT self-verify inputs
             // (snap=None). Snap map inflated prior, entry passed
             // quarantine then self-verify failed 16->17 no catch.
-            let snap_att_map: Option<&HashMap<String, i64>> = None;
+            let _snap_att_map: Option<&HashMap<String, i64>> = None;
             let mut quarantine: Vec<PendingMazeUpdate> = Vec::new();
             let mut quarantine_idx: HashSet<usize> = HashSet::new();
             let parent_immediate = parent_block_once.as_ref()
@@ -9608,24 +9717,9 @@ impl ConsensusEngine {
                 .filter(|(_, u)| u.get("caught_at_nonce").is_some_and(|v| !v.is_null())
                     && !(parent_immediate && !u.get("mut_epoch").is_some_and(|v| !v.is_null())))
                 .filter(|(_, u)| {
-                    // SLOWPREP-13604: catch proof verify (maze
-                    // regen/root) cached by exact entry; same
-                    // pending set revalidated every prep round.
-                    // PREP13667: failures cached per block too.
-                    let key = format!("{}:{}:{}:{}:{}:{}", u.get("maze_id").and_then(Value::as_str).unwrap_or(""), u.get("new_size").map(value_as_i64).unwrap_or(0), u.get("caught_at_nonce").map(value_as_i64).unwrap_or(0), u.get("seed").and_then(Value::as_str).unwrap_or(""), u.get("parent_seed").and_then(Value::as_str).unwrap_or(""), u.get("mut_epoch").map(value_as_i64).unwrap_or(-1));
-                    if self.proof_verify_cache.lock().contains(&key) { return true; }
-                    if self.proof_verify_fail_cache.lock().get(&key) == Some(&block_id) { return false; }
-                    let ok = self.verify_maze_proof_entry(block_id, u, "maze_update").is_ok();
-                    if ok {
-                        let mut g = self.proof_verify_cache.lock();
-                        if g.len() > 16384 { g.clear(); }
-                        g.insert(key);
-                    } else {
-                        let mut g = self.proof_verify_fail_cache.lock();
-                        if g.len() > 16384 { g.clear(); }
-                        g.insert(key, block_id);
-                    }
-                    ok
+                    // P2P-WEDGE-1: unified exact-entry verdict
+                    // cache shared with quarantine/att stages.
+                    self.verify_entry_cached(block_id, u, "maze_update").is_ok()
                 })
                 .map(|(i, _)| i).collect()
             };
@@ -9638,6 +9732,18 @@ impl ConsensusEngine {
                 let psz = pf.get("new_size").map(value_as_i64).unwrap_or(0);
                 if pm.is_empty() || psz <= 0 { None } else { Some((pm, psz)) }
             }).collect();
+            // P2P-WEDGE-1: pending_quarantine verified
+            // sequentially (8633ms block16627); verdicts are
+            // independent + cached, precompute in parallel,
+            // deterministic by index. snap_att_map is None in
+            // producer prep, so cached verdict is exact.
+            let _pend_verdicts: std::collections::HashMap<usize, Result<(), String>> = {
+                use rayon::prelude::*;
+                pending_vals.par_iter().enumerate()
+                    .filter(|(i, _)| !valid_catch.contains(i))
+                    .map(|(i, u)| (i, self.verify_entry_cached(block_id, u, "maze_update")))
+                    .collect()
+            };
             for (qi, u) in pending_updates.clone().iter().enumerate() {
                 // IMMEDIATE-MUT producer parity (node.py): pending
                 // static catches seal only in first immediate
@@ -9687,19 +9793,11 @@ impl ConsensusEngine {
                 // that verdict is exact; re-verifying every entry
                 // uncached was ~half the 131s prep.
                 if valid_catch.contains(&qi) { continue; }
-                // RACE-1: caught entry already failed valid_catch
-                // verify this block; do not verify a second time.
-                if u.caught_at_nonce.is_some() {
-                    let _fk = format!("{}:{}:{}:{}:{}:{}", u.maze_id, u.new_size,
-                        u.caught_at_nonce.unwrap_or(0), u.seed,
-                        u.extra.get("parent_seed").and_then(Value::as_str).unwrap_or(""),
-                        u.extra.get("mut_epoch").map(value_as_i64).unwrap_or(-1));
-                    if self.proof_verify_fail_cache.lock().get(&_fk) == Some(&block_id) {
-                        quarantine.push(u.clone()); quarantine_idx.insert(qi); continue;
-                    }
-                }
-                let Ok(entry) = serde_json::to_value(u) else { quarantine.push(u.clone()); quarantine_idx.insert(qi); continue };
-                if let Err(e) = self.verify_maze_proof_entry_snap(block_id, &entry, "maze_update", snap_att_map) {
+                // P2P-WEDGE-1: verdict precomputed above
+                // (cached; caught failures are instant).
+                let _verdict = _pend_verdicts.get(&qi).cloned()
+                    .unwrap_or_else(|| self.verify_entry_cached(block_id, &pending_vals[qi], "maze_update"));
+                if let Err(e) = _verdict {
                     if candidate_ids.contains(&u.maze_id.to_ascii_lowercase())
                         || candidate_ids.contains(miner_id)
                     {
@@ -9772,43 +9870,35 @@ impl ConsensusEngine {
             // decides whether the round can still seal.
             // RACE-1: att-proof verifies independent; parallel
             // precompute, deterministic retain by index.
-            let _att_ok: std::collections::HashSet<usize> = {
+            // P2P-WEDGE-1: failures were verified twice
+            // (parallel filter + sequential retain) and never
+            // negative-cached; att_r71 was 59327ms block16627.
+            let _att_verdicts: std::collections::HashMap<usize, Result<(), String>> = {
                 use rayon::prelude::*;
-                att_proofs.par_iter().enumerate().filter(|(_, pf)| {
-                    pf.get("caught_at_nonce").is_some_and(|v| !v.is_null())
-                        && (self.proof_verify_cache.lock().contains(&pf.to_string())
-                            || self.verify_maze_proof_entry(block_id, pf, "attestation_proof").is_ok())
-                }).map(|(i, _)| i).collect()
+                att_proofs.par_iter().enumerate()
+                    .filter(|(_, pf)| pf.get("caught_at_nonce").is_some_and(|v| !v.is_null()))
+                    .map(|(i, pf)| (i, self.verify_entry_cached(block_id, pf, "attestation_proof")))
+                    .collect()
             };
             let mut _att_i = 0usize;
             att_proofs.retain(|pf| {
-                let _keep = _att_ok.contains(&_att_i); _att_i += 1;
-                if !_keep && pf.get("caught_at_nonce").is_some_and(|v| !v.is_null()) {
-                    // fall through to exact sequential verdict/log below
-                } else if _keep {
-                    let _pf_key = pf.to_string();
-                    let mut g = self.proof_verify_cache.lock();
-                    if g.len() > 16384 { g.clear(); }
-                    g.insert(_pf_key);
-                    return true;
-                }
+                let _i = _att_i; _att_i += 1;
                 if !pf.get("caught_at_nonce").is_some_and(|v| !v.is_null()) {
-                    warn!("[LOG6-3] block {block_id}: dropping nonce-less attestation_proof");
+                    if self.log_once(format!("att_nonceless:{block_id}")) {
+                        warn!("[LOG6-3] block {block_id}: dropping nonce-less attestation_proof");
+                    }
                     return false;
                 }
-                let _pf_key = pf.to_string();
-                if self.proof_verify_cache.lock().contains(&_pf_key) { return true; }
-                match self.verify_maze_proof_entry(block_id, pf, "attestation_proof") {
-                    Ok(()) => {
-                        let mut g = self.proof_verify_cache.lock();
-                        if g.len() > 16384 { g.clear(); }
-                        g.insert(_pf_key);
-                        true
-                    }
-                    Err(e) => {
-                        warn!("[SEAL] block {block_id}: dropping invalid attestation_proof: {e}");
+                match _att_verdicts.get(&_i) {
+                    Some(Ok(())) => true,
+                    Some(Err(e)) => {
+                        let _mid = pf.get("maze_id").and_then(Value::as_str).unwrap_or("");
+                        if self.log_once(format!("att_drop:{block_id}:{_mid}")) {
+                            warn!("[SEAL] block {block_id}: dropping invalid attestation_proof: {e}");
+                        }
                         false
                     }
+                    None => false,
                 }
             });
             // R71: winner + candidate sizes must resolve from the exact
@@ -11835,6 +11925,28 @@ pub struct Database {
     proven_scan_cache: RwLock<Option<(u64, String, HashMap<String, i64>)>>,
 }
 
+/// ISSUE8-1: one `blocks` row as stored, before JSON decode.
+struct RawBlockRow {
+    id: i64,
+    ts: f64,
+    phash: String,
+    miners_raw: String,
+    hash: String,
+    reward: i64,
+    tx_count: i64,
+    merkle_root: String,
+    nonce: i64,
+    difficulty: i64,
+    version: String,
+    challenge: String,
+    coverage: f64,
+    total_tx_value: i64,
+    total_fees: i64,
+    tx_hashes_raw: String,
+    finalized_int: i64,
+    proof_raw: String,
+}
+
 impl Database {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let conn = Connection::open(path.as_ref())
@@ -12111,61 +12223,74 @@ impl Database {
 
     // --- Blocks -----------------------------------------------------------
 
-    fn unpack_block_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-        let id: i64 = row.get("id")?;
-        let ts: f64 = row.get("ts")?;
-        let phash: String = row.get("phash")?;
-        let miners_raw: String = row.get::<_, Option<String>>("miners")?.unwrap_or_default();
-        let hash: String = row.get("hash")?;
-        let reward: i64 = row.get("reward")?;
-        let tx_count: i64 = row.get("tx_count")?;
-        let merkle_root: String = row.get::<_, Option<String>>("merkle_root")?.unwrap_or_default();
-        let nonce: i64 = row.get("nonce")?;
-        let difficulty: i64 = row.get("difficulty")?;
-        let version: String = row.get::<_, Option<String>>("version")?.unwrap_or_default();
-        let challenge: String = row.get::<_, Option<String>>("challenge")?.unwrap_or_default();
-        let coverage: f64 = row.get::<_, Option<f64>>("coverage")?.unwrap_or(1.0);
-        let total_tx_value: i64 = row.get("total_tx_value")?;
-        let total_fees: i64 = row.get("total_fees")?;
-        let tx_hashes_raw: String = row.get::<_, Option<String>>("tx_hashes")?.unwrap_or_default();
-        let finalized_int: i64 = row.get("finalized")?;
-        let proof_raw: String = row.get::<_, Option<String>>("proof")?.unwrap_or_default();
+    /// ISSUE8-1: raw block columns captured under the conn lock.
+    /// JSON decoding (proof/tx_hashes/miners) happens in
+    /// `decode_block_row` AFTER the lock is released, so a large
+    /// proof no longer stalls every other DB user (append/import,
+    /// move upserts) behind the single SQLite conn mutex.
+    fn capture_block_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawBlockRow> {
+        Ok(RawBlockRow {
+            id: row.get("id")?,
+            ts: row.get("ts")?,
+            phash: row.get("phash")?,
+            miners_raw: row.get::<_, Option<String>>("miners")?.unwrap_or_default(),
+            hash: row.get("hash")?,
+            reward: row.get("reward")?,
+            tx_count: row.get("tx_count")?,
+            merkle_root: row.get::<_, Option<String>>("merkle_root")?.unwrap_or_default(),
+            nonce: row.get("nonce")?,
+            difficulty: row.get("difficulty")?,
+            version: row.get::<_, Option<String>>("version")?.unwrap_or_default(),
+            challenge: row.get::<_, Option<String>>("challenge")?.unwrap_or_default(),
+            coverage: row.get::<_, Option<f64>>("coverage")?.unwrap_or(1.0),
+            total_tx_value: row.get("total_tx_value")?,
+            total_fees: row.get("total_fees")?,
+            tx_hashes_raw: row.get::<_, Option<String>>("tx_hashes")?.unwrap_or_default(),
+            finalized_int: row.get("finalized")?,
+            proof_raw: row.get::<_, Option<String>>("proof")?.unwrap_or_default(),
+        })
+    }
 
-        let miners: Vec<Value> = if miners_raw.is_empty() {
+    /// Exact former `unpack_block_row` decode: column fields first,
+    /// then every proof field overwrites (legacy overrides kept),
+    /// NULL columns already defaulted at capture, invalid
+    /// tx_hashes/proof JSON ignored exactly as before.
+    fn decode_block_row(raw: RawBlockRow) -> Value {
+        let miners: Vec<Value> = if raw.miners_raw.is_empty() {
             Vec::new()
         } else {
-            miners_raw
+            raw.miners_raw
                 .split(',')
                 .map(|s| Value::String(s.to_string()))
                 .collect()
         };
-        let tx_hashes: Value = if tx_hashes_raw.is_empty() {
+        let tx_hashes: Value = if raw.tx_hashes_raw.is_empty() {
             Value::Array(Vec::new())
         } else {
-            serde_json::from_str(&tx_hashes_raw).unwrap_or_else(|_| Value::Array(Vec::new()))
+            serde_json::from_str(&raw.tx_hashes_raw).unwrap_or_else(|_| Value::Array(Vec::new()))
         };
 
         let mut map = Map::new();
-        map.insert("id".to_string(), Value::from(id));
-        map.insert("ts".to_string(), Value::from(ts));
-        map.insert("phash".to_string(), Value::String(phash));
+        map.insert("id".to_string(), Value::from(raw.id));
+        map.insert("ts".to_string(), Value::from(raw.ts));
+        map.insert("phash".to_string(), Value::String(raw.phash));
         map.insert("miners".to_string(), Value::Array(miners));
-        map.insert("hash".to_string(), Value::String(hash));
-        map.insert("reward".to_string(), Value::from(reward));
-        map.insert("tx_count".to_string(), Value::from(tx_count));
-        map.insert("merkle_root".to_string(), Value::String(merkle_root));
-        map.insert("nonce".to_string(), Value::from(nonce));
-        map.insert("difficulty".to_string(), Value::from(difficulty));
-        map.insert("version".to_string(), Value::String(version));
-        map.insert("challenge".to_string(), Value::String(challenge));
-        map.insert("coverage".to_string(), Value::from(coverage));
-        map.insert("total_tx_value".to_string(), Value::from(total_tx_value));
-        map.insert("total_fees".to_string(), Value::from(total_fees));
+        map.insert("hash".to_string(), Value::String(raw.hash));
+        map.insert("reward".to_string(), Value::from(raw.reward));
+        map.insert("tx_count".to_string(), Value::from(raw.tx_count));
+        map.insert("merkle_root".to_string(), Value::String(raw.merkle_root));
+        map.insert("nonce".to_string(), Value::from(raw.nonce));
+        map.insert("difficulty".to_string(), Value::from(raw.difficulty));
+        map.insert("version".to_string(), Value::String(raw.version));
+        map.insert("challenge".to_string(), Value::String(raw.challenge));
+        map.insert("coverage".to_string(), Value::from(raw.coverage));
+        map.insert("total_tx_value".to_string(), Value::from(raw.total_tx_value));
+        map.insert("total_fees".to_string(), Value::from(raw.total_fees));
         map.insert("tx_hashes".to_string(), tx_hashes);
-        map.insert("finalized".to_string(), Value::Bool(finalized_int != 0));
+        map.insert("finalized".to_string(), Value::Bool(raw.finalized_int != 0));
 
-        if !proof_raw.is_empty() {
-            if let Ok(Value::Object(proof_map)) = serde_json::from_str::<Value>(&proof_raw) {
+        if !raw.proof_raw.is_empty() {
+            if let Ok(Value::Object(proof_map)) = serde_json::from_str::<Value>(&raw.proof_raw) {
                 for (k, v) in proof_map {
                     // LIVE13540-1: restore every preserved extra field
                     // (build/build_marker/future hash-bound fields).
@@ -12173,7 +12298,7 @@ impl Database {
                 }
             }
         }
-        Ok(Value::Object(map))
+        Value::Object(map)
     }
 
     fn insert_block_on_conn(conn: &Connection, block: &Value) -> Result<(), String> {
@@ -12305,38 +12430,67 @@ impl Database {
     }
 
     pub fn refresh_tip_cache(&self) -> Result<(), String> {
-        let latest = {
+        // ISSUE8-1: capture raw row under the lock, decode after
+        // releasing it. The decoded tip is only installed after
+        // re-checking (cheap id/hash, under the conn lock) that it
+        // is still the DB tip, so a block appended while decoding
+        // cannot be overwritten by the older decoded tip; on a
+        // changed tip, recapture. Bounded: after 8 changed-tip
+        // rounds nothing is installed (append path maintains tip;
+        // next refresh recaptures).
+        for _ in 0..8 {
+            let raw = {
+                let conn = self.conn.lock();
+                conn.query_row(
+                    "SELECT * FROM blocks ORDER BY id DESC LIMIT 1",
+                    [],
+                    Self::capture_block_row,
+                )
+                .optional()
+                .map_err(|e| format!("get_latest_block failed: {e}"))?
+            };
+            let captured = raw.as_ref().map(|r| (r.id, r.hash.clone()));
+            let latest = raw.map(Self::decode_block_row);
             let conn = self.conn.lock();
-            conn.query_row(
-                "SELECT * FROM blocks ORDER BY id DESC LIMIT 1",
-                [],
-                Self::unpack_block_row,
-            )
-            .optional()
-            .map_err(|e| format!("get_latest_block failed: {e}"))?
-        };
-        let mut tip = self.cached_tip.write();
-        *tip = latest.map(|b| {
-            let id = b.get("id").and_then(Value::as_u64).unwrap_or(0);
-            let hash = b
-                .get("hash")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            (id, hash, b)
-        });
+            let current: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT id, hash FROM blocks ORDER BY id DESC LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| format!("get_latest_block failed: {e}"))?;
+            if current != captured {
+                continue;
+            }
+            let mut tip = self.cached_tip.write();
+            *tip = latest.map(|b| {
+                let id = b.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let hash = b
+                    .get("hash")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                (id, hash, b)
+            });
+            return Ok(());
+        }
         Ok(())
     }
 
     pub fn get_block_by_id(&self, block_id: u64) -> Result<Option<Value>, String> {
-        let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT * FROM blocks WHERE id = ?1",
-            params![block_id as i64],
-            Self::unpack_block_row,
-        )
-        .optional()
-        .map_err(|e| format!("get_block_by_id({block_id}) failed: {e}"))
+        // ISSUE8-1: raw capture under lock, proof decode after.
+        let raw = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT * FROM blocks WHERE id = ?1",
+                params![block_id as i64],
+                Self::capture_block_row,
+            )
+            .optional()
+            .map_err(|e| format!("get_block_by_id({block_id}) failed: {e}"))?
+        };
+        Ok(raw.map(Self::decode_block_row))
     }
 
     /// Python `_proven_update_size`: newest sealed maze_update size
@@ -12488,28 +12642,36 @@ impl Database {
     }
 
     pub fn get_block_by_hash(&self, hash: &str) -> Result<Option<Value>, String> {
-        let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT * FROM blocks WHERE hash = ?1",
-            params![hash],
-            Self::unpack_block_row,
-        )
-        .optional()
-        .map_err(|e| format!("get_block_by_hash failed: {e}"))
+        // ISSUE8-1: raw capture under lock, proof decode after.
+        let raw = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT * FROM blocks WHERE hash = ?1",
+                params![hash],
+                Self::capture_block_row,
+            )
+            .optional()
+            .map_err(|e| format!("get_block_by_hash failed: {e}"))?
+        };
+        Ok(raw.map(Self::decode_block_row))
     }
 
     pub fn get_latest_block(&self) -> Result<Option<Value>, String> {
         if let Some((_, _, ref b)) = *self.cached_tip.read() {
             return Ok(Some(b.clone()));
         }
-        let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT * FROM blocks ORDER BY id DESC LIMIT 1",
-            [],
-            Self::unpack_block_row,
-        )
-        .optional()
-        .map_err(|e| format!("get_latest_block failed: {e}"))
+        // ISSUE8-1: raw capture under lock, proof decode after.
+        let raw = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT * FROM blocks ORDER BY id DESC LIMIT 1",
+                [],
+                Self::capture_block_row,
+            )
+            .optional()
+            .map_err(|e| format!("get_latest_block failed: {e}"))?
+        };
+        Ok(raw.map(Self::decode_block_row))
     }
 
     /// Returns `(latest_block_id, latest_block_hash)` if any block is stored.
@@ -12565,21 +12727,28 @@ impl Database {
         end_id: u64,
         limit: usize,
     ) -> Result<Vec<Value>, String> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT * FROM blocks WHERE id >= ?1 AND id <= ?2 ORDER BY id ASC LIMIT ?3")
-            .map_err(|e| format!("get_blocks_range prepare failed: {e}"))?;
-        let rows = stmt
-            .query_map(
-                params![start_id as i64, end_id as i64, limit as i64],
-                Self::unpack_block_row,
-            )
-            .map_err(|e| format!("get_blocks_range query failed: {e}"))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| format!("get_blocks_range row failed: {e}"))?);
-        }
-        Ok(out)
+        // ISSUE8-1: capture every raw row under ONE lock hold
+        // (same range consistency as before: no writer can
+        // interleave between rows), then decode proofs after
+        // releasing the conn mutex.
+        let raws: Vec<RawBlockRow> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn
+                .prepare("SELECT * FROM blocks WHERE id >= ?1 AND id <= ?2 ORDER BY id ASC LIMIT ?3")
+                .map_err(|e| format!("get_blocks_range prepare failed: {e}"))?;
+            let rows = stmt
+                .query_map(
+                    params![start_id as i64, end_id as i64, limit as i64],
+                    Self::capture_block_row,
+                )
+                .map_err(|e| format!("get_blocks_range query failed: {e}"))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| format!("get_blocks_range row failed: {e}"))?);
+            }
+            out
+        };
+        Ok(raws.into_iter().map(Self::decode_block_row).collect())
     }
 
     /// Python get_blocks page: newest-first light rows
@@ -13328,14 +13497,15 @@ impl Database {
             return Ok(Some(hit.clone()));
         }
         let conn = self.conn.lock();
-        let row = conn
-            .query_row(
-                "SELECT * FROM minermazes WHERE maze_id = ?1",
-                params![maze_id],
-                Self::row_to_maze,
-            )
+        // ISSUE8-3: cached prepared statement (was prepare-per-call).
+        let mut stmt = conn
+            .prepare_cached("SELECT * FROM minermazes WHERE maze_id = ?1")
+            .map_err(|e| format!("get_maze_by_id prepare failed: {e}"))?;
+        let row = stmt
+            .query_row(params![maze_id], Self::row_to_maze)
             .optional()
             .map_err(|e| format!("get_maze_by_id failed: {e}"))?;
+        drop(stmt);
         drop(conn);
         if let Some(ref m) = row {
             self.cache_put_maze(m);
@@ -13502,8 +13672,11 @@ impl Database {
 
     pub fn get_maze_attestation(&self, maze_id: &str) -> Result<Option<MazeAttestation>, String> {
         let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT maze_id,last_size,last_block,last_block_hash,pubkey FROM maze_attestations WHERE maze_id = ?1",
+        // ISSUE8-3: cached prepared statement (was prepare-per-call).
+        let mut stmt = conn
+            .prepare_cached("SELECT maze_id,last_size,last_block,last_block_hash,pubkey FROM maze_attestations WHERE maze_id = ?1")
+            .map_err(|e| format!("get_maze_attestation prepare failed: {e}"))?;
+        stmt.query_row(
             params![maze_id],
             |row| {
                 Ok(MazeAttestation {
@@ -13585,8 +13758,11 @@ impl Database {
 
     pub fn get_maze_proof(&self, maze_id: &str) -> Result<Option<MazeProofRow>, String> {
         let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT maze_id,new_size,proof_json,updated_block FROM maze_proofs WHERE maze_id = ?1 ORDER BY new_size DESC LIMIT 1",
+        // ISSUE8-3: cached prepared statement (was prepare-per-call).
+        let mut stmt = conn
+            .prepare_cached("SELECT maze_id,new_size,proof_json,updated_block FROM maze_proofs WHERE maze_id = ?1 ORDER BY new_size DESC LIMIT 1")
+            .map_err(|e| format!("get_maze_proof prepare failed: {e}"))?;
+        stmt.query_row(
             params![maze_id],
             |row| {
                 Ok(MazeProofRow {
@@ -13607,8 +13783,11 @@ impl Database {
         size: i64,
     ) -> Result<Option<MazeProofRow>, String> {
         let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT maze_id,new_size,proof_json,updated_block FROM maze_proofs WHERE maze_id = ?1 AND new_size = ?2",
+        // ISSUE8-3: cached prepared statement (was prepare-per-call).
+        let mut stmt = conn
+            .prepare_cached("SELECT maze_id,new_size,proof_json,updated_block FROM maze_proofs WHERE maze_id = ?1 AND new_size = ?2")
+            .map_err(|e| format!("get_maze_proof_for_size prepare failed: {e}"))?;
+        stmt.query_row(
             params![maze_id, size],
             |row| {
                 Ok(MazeProofRow {
@@ -21648,6 +21827,169 @@ struct PendingHistoryReq {
     tx: Option<oneshot::Sender<Vec<Value>>>,
 }
 
+/// ISSUE8-5: a `MSG_BLOCKS` reply may consume the pending
+/// snapshot-history slot only if it actually answers the request:
+/// non-empty, every block carries a valid id inside
+/// `[start, end]`, and the requested `start` block is present.
+/// A trimmed reply (`100..=103` for `100..=110`, frame budget)
+/// still matches; a later partial (`105..=110`) does not consume
+/// the slot, so the real `100..` reply can still reach the
+/// waiter instead of falling through to import while the waiter
+/// times out / rejects on the missing starting block.
+pub(crate) fn snapshot_history_reply_matches(blocks: &[Value], start: u64, end: u64) -> bool {
+    if blocks.is_empty() || start > end {
+        return false;
+    }
+    let mut has_start = false;
+    for b in blocks {
+        let Some(id) = b.get("id").and_then(Value::as_u64) else {
+            return false;
+        };
+        if id < start || id > end {
+            return false;
+        }
+        if id == start {
+            has_start = true;
+        }
+    }
+    has_start
+}
+
+
+/// ISSUE8-4: duplicate `MSG_GET_BLOCKS` coalescing. Replies carry
+/// no request id, so this is deliberately conservative and
+/// fail-open: only an exact (peer address, conn_id, start, end)
+/// repeat, or a range fully covered by an in-flight range to the
+/// same peer connection, inside a short TTL is suppressed (the
+/// covering reply imports every block the subset asked for).
+/// Snapshot-history requests always force-send: their waiter
+/// only accepts replies inside its exact chunk range, so a
+/// covering sync reply must never substitute for them. A
+/// reconnect (new conn_id), a partially-overlapping range, a
+/// different peer, TTL expiry, or any overlapping `MSG_BLOCKS`
+/// reply (trimmed replies included) all allow an immediate
+/// re-send, so a lost/trimmed reply can never suppress the only
+/// retry for longer than the TTL -- and the sync loop's own
+/// retry cadence is >= the TTL. Wire bytes unchanged.
+pub(crate) const BLOCK_REQ_COALESCE_TTL_SEC: f64 = 8.0;
+const BLOCK_REQ_COALESCE_CAP: usize = 4096;
+
+#[derive(Default)]
+pub(crate) struct BlockReqCoalescer {
+    // (peer address, conn_id, start, end) -> expiry (unix secs)
+    inflight: HashMap<(String, u64, u64, u64), f64>,
+}
+
+impl BlockReqCoalescer {
+    /// True = caller should send (and the request is registered);
+    /// false = exact duplicate already in flight, coalesce it.
+    pub(crate) fn try_acquire(
+        &mut self,
+        peer: &str,
+        conn_id: u64,
+        start: u64,
+        end: u64,
+        now: f64,
+    ) -> bool {
+        if start > end {
+            return true; // malformed range: fail open, never suppress
+        }
+        let key = (peer.to_string(), conn_id, start, end);
+        if let Some(&expiry) = self.inflight.get(&key) {
+            if now < expiry {
+                return false;
+            }
+        }
+        // Fully covered by an in-flight range to same connection?
+        if self.inflight.iter().any(|((addr, cid, s0, e0), expiry)| {
+            addr == peer && *cid == conn_id && *s0 <= start && end <= *e0 && now < *expiry
+        }) {
+            return false;
+        }
+        if self.inflight.len() >= BLOCK_REQ_COALESCE_CAP {
+            self.inflight.retain(|_, expiry| now < *expiry);
+            if self.inflight.len() >= BLOCK_REQ_COALESCE_CAP {
+                // Fail open: send unregistered rather than risk
+                // suppressing a needed retry or growing unbounded.
+                return true;
+            }
+        }
+        self.inflight
+            .insert(key, now + BLOCK_REQ_COALESCE_TTL_SEC);
+        true
+    }
+
+    /// A reply arrived from `peer` covering ids `[min_id, max_id]`:
+    /// clear every in-flight entry for that peer it overlaps, so
+    /// the next window / retry sends immediately. Clearing is
+    /// always safe (it only permits an earlier re-send).
+    pub(crate) fn complete_reply(&mut self, peer: &str, min_id: u64, max_id: u64) {
+        self.inflight.retain(|(addr, _, start, end), _| {
+            !(addr == peer && *start <= max_id && min_id <= *end)
+        });
+    }
+
+    /// Send failed to enqueue: forget the registration so the
+    /// next attempt is not suppressed.
+    pub(crate) fn release(&mut self, peer: &str, conn_id: u64, start: u64, end: u64) {
+        self.inflight
+            .remove(&(peer.to_string(), conn_id, start, end));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inflight.len()
+    }
+}
+
+/// ISSUE8-6: verified common-prefix reuse for snapshot history.
+/// `prefix` is the longest local run from the window start that
+/// is present, hash-valid (legacy-repaired) and phash-chained.
+/// It may be reused only when a fetched tail overlaps its last
+/// block and that overlap block's hash equals the local one --
+/// anchoring the whole prefix to the snapshot chain -- and the
+/// joined window phash-chains into the snapshot tip. Any anchor
+/// mismatch means the prefix is a fork: caller must refetch the
+/// full window so `apply_verified_snapshot` replaces fork rows
+/// (SNAP-FORK-WINDOW-1). Returns the joined window on success.
+pub(crate) fn join_snapshot_prefix_tail(
+    prefix: &[Value],
+    tail: &[Value],
+    tip_block: &Value,
+) -> Option<Vec<Value>> {
+    if prefix.len() < 2 || tail.is_empty() {
+        return None;
+    }
+    let anchor = prefix.last()?;
+    let overlap = tail.first()?;
+    if anchor.get("id").and_then(Value::as_u64)
+        != overlap.get("id").and_then(Value::as_u64)
+        || anchor.get("hash").and_then(Value::as_str)
+            != overlap.get("hash").and_then(Value::as_str)
+    {
+        return None; // fork prefix: full refetch required
+    }
+    // Canonical overlap block comes from the network tail.
+    let mut joined: Vec<Value> = prefix[..prefix.len() - 1].to_vec();
+    joined.extend(tail.iter().cloned());
+    for pair in joined.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        let (Some(aid), Some(bid)) = (
+            a.get("id").and_then(Value::as_u64),
+            b.get("id").and_then(Value::as_u64),
+        ) else {
+            return None;
+        };
+        if bid != aid + 1 || b.get("phash") != a.get("hash") {
+            return None;
+        }
+    }
+    if tip_block.get("phash") != joined.last()?.get("hash") {
+        return None;
+    }
+    Some(joined)
+}
+
 struct ForeignMinerRecord {
     maze_id: String,
     host_node_id: String,
@@ -21701,6 +22043,7 @@ pub struct P2pManager {
     pending_tip_reqs: Mutex<HashMap<String, oneshot::Sender<(u64, String)>>>,
     pending_snapshot_reqs: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     pending_history_reqs: Mutex<HashMap<String, PendingHistoryReq>>,
+    block_req_coalescer: Mutex<BlockReqCoalescer>, // ISSUE8-4
     pending_checkpoint_reqs: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     foreign_miners: RwLock<HashMap<String, ForeignMinerRecord>>,
     // MEMLEAK-1: per-peer history/snapshot serve rate (issue #2:
@@ -21792,6 +22135,7 @@ impl P2pManager {
             pending_tip_reqs: Mutex::new(HashMap::new()),
             pending_snapshot_reqs: Mutex::new(HashMap::new()),
             pending_history_reqs: Mutex::new(HashMap::new()),
+            block_req_coalescer: Mutex::new(BlockReqCoalescer::default()),
             pending_checkpoint_reqs: Mutex::new(HashMap::new()),
             foreign_miners: RwLock::new(HashMap::new()),
             serve_rate: Mutex::new(HashMap::new()),
@@ -22781,6 +23125,42 @@ impl P2pManager {
         peer.send_queue.enqueue(msg_type, payload)
     }
 
+    /// ISSUE8-4: send `MSG_GET_BLOCKS {start,end}` unless an exact
+    /// duplicate to the same peer connection is already in flight
+    /// (see BlockReqCoalescer). `force` bypasses coalescing for
+    /// explicit retries (snapshot-history reconnect resend).
+    /// Returns true if a message was enqueued.
+    fn request_blocks(&self, peer: &PeerHandle, start: u64, end: u64, force: bool) -> bool {
+        if !force
+            && !self.block_req_coalescer.lock().try_acquire(
+                &peer.address,
+                peer.conn_id,
+                start,
+                end,
+                unix_now_f64(),
+            )
+        {
+            debug!(
+                "[P2P] GET_BLOCKS [{},{}] to {} coalesced (duplicate in flight)",
+                start, end, peer.address
+            );
+            return false;
+        }
+        let Ok(bytes) = serde_json::to_vec(&json!({ "start": start, "end": end })) else {
+            self.block_req_coalescer
+                .lock()
+                .release(&peer.address, peer.conn_id, start, end);
+            return false;
+        };
+        let sent = self.send_message(peer, MSG_GET_BLOCKS, bytes);
+        if !sent {
+            self.block_req_coalescer
+                .lock()
+                .release(&peer.address, peer.conn_id, start, end);
+        }
+        sent
+    }
+
     /// MEMLEAK-1: serve-rate gate. kind 0 = GET_BLOCKS (30/10s/peer,
     /// sync pipeline is 4 windows), kind 1 = GET_SNAPSHOT (3/60s/peer).
     /// Excess requests are dropped; honest peers retry on their sync
@@ -23082,12 +23462,15 @@ impl P2pManager {
                 }
             }
             MSG_BLOCKS => {
-                if let Ok(resp) = serde_json::from_slice::<Value>(&data) {
-                    let blocks = resp
-                        .get("blocks")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
+                if let Ok(mut resp) = serde_json::from_slice::<Value>(&data) {
+                    // ISSUE8-2: take ownership of the received array
+                    // instead of deep-cloning the whole page out of
+                    // the parsed envelope (and again into the
+                    // history waiter below).
+                    let mut blocks: Vec<Value> = match resp.get_mut("blocks") {
+                        Some(Value::Array(arr)) => std::mem::take(arr),
+                        _ => Vec::new(),
+                    };
                     if let Some(last_id) = blocks
                         .last()
                         .and_then(|b| b.get("id").and_then(Value::as_u64))
@@ -23096,41 +23479,62 @@ impl P2pManager {
                         peer.height
                             .fetch_max(self.bound_peer_height(last_id + 1), Ordering::AcqRel);
                     }
+                    // ISSUE8-4: any reply (incl. trimmed) clears
+                    // overlapping in-flight requests for this peer.
+                    {
+                        let ids: Vec<u64> = blocks
+                            .iter()
+                            .filter_map(|b| b.get("id").and_then(Value::as_u64))
+                            .collect();
+                        if let (Some(&lo), Some(&hi)) = (ids.iter().min(), ids.iter().max()) {
+                            self.block_req_coalescer
+                                .lock()
+                                .complete_reply(&peer.address, lo, hi);
+                        }
+                    }
 
-                    // R21: route to pending snapshot history fetch ONLY if block ids fall within [start, end]
+                    // R21 + ISSUE8-5: route to the pending snapshot
+                    // history fetch ONLY if the reply answers it
+                    // (requested start present, all ids valid and
+                    // in [start, end]; trimmed replies still route).
+                    // A non-matching partial must not consume the
+                    // one-shot slot: it falls through to the normal
+                    // import path below and a later matching reply
+                    // still reaches the waiter. Cancelled waiter
+                    // (receiver dropped / tx already taken) keeps
+                    // the old behaviour: matching reply is consumed,
+                    // not imported.
                     let routed_to_hist = {
                         let mut map = self.pending_history_reqs.lock();
-                        if let Some(entry) = map.get_mut(&peer.address) {
-                            let ids: Vec<u64> = blocks
-                                .iter()
-                                .filter_map(|b| b.get("id").and_then(Value::as_u64))
-                                .collect();
-                            let matches_range = !ids.is_empty()
-                                && ids.iter().copied().min().unwrap_or(u64::MAX) >= entry.start
-                                && ids.iter().copied().max().unwrap_or(0) <= entry.end;
-                            if matches_range {
+                        match map.get_mut(&peer.address) {
+                            Some(entry)
+                                if snapshot_history_reply_matches(
+                                    &blocks, entry.start, entry.end,
+                                ) =>
+                            {
                                 if let Some(tx) = entry.tx.take() {
-                                    let _ = tx.send(blocks.clone());
-                                    true
-                                } else {
-                                    false
+                                    let _ = tx.send(std::mem::take(&mut blocks));
                                 }
-                            } else {
-                                false
+                                true
                             }
-                        } else {
-                            false
+                            _ => false,
                         }
                     };
 
                     if !routed_to_hist && !blocks.is_empty() {
                         let local_h = self.consensus.height();
-                        let ids: Vec<u64> = blocks
-                            .iter()
-                            .filter_map(|b| b.get("id").and_then(Value::as_u64))
-                            .collect();
-                        let pure_forward = ids.iter().all(|id| *id >= local_h)
-                            && ids.iter().min().is_some_and(|id| *id > local_h);
+                        let mut min_id: Option<u64> = None;
+                        let mut all_forward = true;
+                        for b in &blocks {
+                            if let Some(id) = b.get("id").and_then(Value::as_u64) {
+                                min_id = Some(min_id.map_or(id, |m: u64| m.min(id)));
+                                if id < local_h {
+                                    all_forward = false;
+                                }
+                            }
+                        }
+                        let pure_forward =
+                            all_forward && min_id.is_some_and(|id| id > local_h);
                         let blocks = if pure_forward {
                             // Bounded future buffer for pipelined sync:
                             // ancestor/fork batches bypass it so fork
@@ -23243,10 +23647,7 @@ impl P2pManager {
                             } else {
                                 (peer_tail.saturating_sub((SYNC_BATCH_BLOCKS as u64) - 1), peer_tail)
                             };
-                            let req = json!({ "start": start, "end": end });
-                            if let Ok(bytes) = serde_json::to_vec(&req) {
-                                let _ = self.send_message(&peer, MSG_GET_BLOCKS, bytes);
-                            }
+                            let _ = self.request_blocks(&peer, start, end, false);
                         }
                         _ => {}
                     }
@@ -23419,13 +23820,24 @@ impl P2pManager {
                 }
             }
             let _guard = consensus.begin_import_guard();
+            // P2P-WEDGE-1: same invalid block + same local tip
+            // was fully re-verified on every peer resend
+            // (block16609 x7+, block16627 root mismatch x2).
+            if let Some(e) = consensus.import_reject_cached(&block) {
+                debug!("[Import] Block {} reject cached: {}", bid, e);
+                *reject_slot.lock() = Some((local_h, e, unix_now_f64()));
+                consensus.note_import_reject(local_h);
+                return "rejected";
+            }
             if let Err(e) = consensus.verify_block_proof(&block, None, false) {
+                consensus.note_import_reject_block(&block, &e);
                 warn!("[Verify] Rejected block {}: {}", bid, e);
                 *reject_slot.lock() = Some((local_h, e, unix_now_f64()));
                 consensus.note_import_reject(local_h);
                 return "rejected";
             }
             if let Err(e) = consensus.append_block(&block, true) {
+                consensus.note_import_reject_block(&block, &e);
                 warn!("[Import] Append failed for block {}: {}", bid, e);
                 *reject_slot.lock() = Some((local_h, e, unix_now_f64()));
                 consensus.note_import_reject(local_h);
@@ -23693,13 +24105,21 @@ impl P2pManager {
                         break;
                     }
                 }
+                if let Some(e) = consensus.import_reject_cached(&block) {
+                    debug!("[Import] Block {} reject cached: {}", bid, e);
+                    *reject_slot.lock() = Some((cur_h, e, unix_now_f64()));
+                    consensus.note_import_reject(cur_h);
+                    break;
+                }
                 if let Err(e) = consensus.verify_block_proof(&block, None, false) {
+                    consensus.note_import_reject_block(&block, &e);
                     warn!("[Import] Block {} failed verify_block_proof: {}", bid, e);
                     *reject_slot.lock() = Some((cur_h, e, unix_now_f64()));
                     consensus.note_import_reject(cur_h);
                     break;
                 }
                 if let Err(e) = consensus.append_block(&block, true) {
+                    consensus.note_import_reject_block(&block, &e);
                     warn!("[Import] Block {} failed append_block: {}", bid, e);
                     *reject_slot.lock() = Some((cur_h, e, unix_now_f64()));
                     consensus.note_import_reject(cur_h);
@@ -23828,57 +24248,80 @@ impl P2pManager {
             return Some(Vec::new());
         }
 
-        // SNAP-FORK-WINDOW-1: a local fork row at any window height must be
-        // replaced, so "present" is not enough. If the whole local window
-        // already hash-chains into the snapshot tip, reuse it without network
-        // traffic; otherwise fetch the entire window (Python parity) so
-        // apply_verified_snapshot can replace differing fork rows.
-        {
-            let mut local: Vec<Value> = Vec::new();
-            let mut local_ok = true;
-            for bid in start..=end {
-                match self.db.get_block_by_id(bid).ok().flatten() {
-                    Some(b) if b.get("id").and_then(Value::as_u64) == Some(bid) => {
-                        // SNAP-HIST-13539: heal a legacy poisoned local
-                        // row (exact-hash repair) instead of refetching
-                        // the same mutated block from the seed forever.
-                        match repair_legacy_block_hash(&b) {
-                            Some(fixed) => {
-                                if fixed != b {
-                                    warn!("[SNAP-HIST-REPAIR] local history block {bid} legacy hash repaired, writing back");
-                                    let _ = self.db.insert_block(&fixed);
+        // SNAP-FORK-WINDOW-1 + ISSUE8-6: a local fork row at any
+        // window height must be replaced, so "present" is not
+        // enough. Collect the longest local prefix from the window
+        // start that is present, hash-valid (legacy-repaired) and
+        // phash-chained. Whole window chaining into the tip reuses
+        // with no network traffic. A shorter prefix is reused only
+        // if the fetched tail overlaps its last block with an
+        // identical hash (anchoring it to the snapshot chain);
+        // anchor mismatch = fork prefix -> full-window refetch so
+        // apply_verified_snapshot replaces differing fork rows.
+        let mut prefix: Vec<Value> = Vec::new();
+        for bid in start..=end {
+            match self.db.get_block_by_id(bid).ok().flatten() {
+                Some(b) if b.get("id").and_then(Value::as_u64) == Some(bid) => {
+                    // SNAP-HIST-13539: heal a legacy poisoned local
+                    // row (exact-hash repair) instead of refetching
+                    // the same mutated block from the seed forever.
+                    match repair_legacy_block_hash(&b) {
+                        Some(fixed) => {
+                            if let Some(prev) = prefix.last() {
+                                if fixed.get("phash") != prev.get("hash") {
+                                    break; // chain break: prefix ends here
                                 }
-                                local.push(fixed);
                             }
-                            None => {
-                                local_ok = false;
-                                break;
+                            if fixed != b {
+                                warn!("[SNAP-HIST-REPAIR] local history block {bid} legacy hash repaired, writing back");
+                                let _ = self.db.insert_block(&fixed);
                             }
+                            prefix.push(fixed);
                         }
-                    }
-                    _ => {
-                        local_ok = false;
-                        break;
+                        None => break,
                     }
                 }
-            }
-            if local_ok {
-                for pair in local.windows(2) {
-                    if pair[1].get("phash") != pair[0].get("hash") {
-                        local_ok = false;
-                        break;
-                    }
-                }
-            }
-            if local_ok
-                && local
-                    .last()
-                    .is_some_and(|b| tip_block.get("phash") == b.get("hash"))
-            {
-                return Some(local);
+                _ => break,
             }
         }
-        let missing: Vec<u64> = (start..=end).collect();
+        if prefix.len() as u64 == end - start + 1
+            && prefix
+                .last()
+                .is_some_and(|b| tip_block.get("phash") == b.get("hash"))
+        {
+            return Some(prefix);
+        }
+        if prefix.len() < 2 || prefix.len() as u64 == end - start + 1 {
+            // <2 saves no traffic (overlap = window start); a full
+            // window not chaining into the tip is a fork window.
+            prefix.clear();
+        }
+        let hist_start = Instant::now();
+        let overall_cap = hist_start + Duration::from_secs(SNAP_HIST_DEADLINE_CAP_SEC);
+        let mut hist_deadline = hist_start + Duration::from_secs(45);
+        let target_addr = peer.address.clone();
+        // Attempt 1 may reuse the anchored prefix; on anchor
+        // mismatch prefix is cleared and attempt 2 fetches the
+        // full window. Overall deadline is shared across attempts.
+        'attempt: loop {
+        let missing_start = if prefix.len() >= 2 {
+            prefix
+                .last()
+                .and_then(|b| b.get("id").and_then(Value::as_u64))
+                .unwrap_or(start)
+        } else {
+            start
+        };
+        if !prefix.is_empty() {
+            info!(
+                "[Sync] Snapshot history reusing verified local prefix [{},{}], fetching tail [{},{}]",
+                start,
+                missing_start,
+                missing_start,
+                end
+            );
+        }
+        let missing: Vec<u64> = (missing_start..=end).collect();
 
         let mut ranges: Vec<(u64, u64)> = Vec::new();
         let mut r0 = missing[0];
@@ -23895,20 +24338,18 @@ impl P2pManager {
         ranges.push((r0, r1));
 
         let mut fetched: BTreeMap<u64, Value> = BTreeMap::new();
-        let hist_start = Instant::now();
-        let overall_cap = hist_start + Duration::from_secs(SNAP_HIST_DEADLINE_CAP_SEC);
-        let mut hist_deadline = hist_start + Duration::from_secs(45);
-        let target_addr = peer.address.clone();
+        if prefix.len() >= 2 {
+            for b in &prefix[..prefix.len() - 1] {
+                if let Some(bid) = b.get("id").and_then(Value::as_u64) {
+                    fetched.insert(bid, b.clone());
+                }
+            }
+        }
 
         for (rs, re) in ranges {
             let mut cur = rs;
             while cur <= re {
                 let chunk_end = re.min(cur + (SNAP_HIST_CHUNK_SIZE as u64) - 1);
-                let payload = match serde_json::to_vec(&json!({ "start": cur, "end": chunk_end })) {
-                    Ok(b) => b,
-                    Err(_) => return None,
-                };
-
                 let (tx, mut rx) = oneshot::channel();
                 self.pending_history_reqs.lock().insert(
                     target_addr.clone(),
@@ -23925,7 +24366,10 @@ impl P2pManager {
                     .get(&target_addr)
                     .cloned()
                     .unwrap_or_else(|| Arc::clone(&peer));
-                let _ = self.send_message(&sent_peer, MSG_GET_BLOCKS, payload.clone());
+                // ISSUE8-4: history always force-sends; a covering
+                // sync reply would not match the waiter's chunk
+                // range and must never substitute for this request.
+                let _ = self.request_blocks(&sent_peer, cur, chunk_end, true);
 
                 let now = Instant::now();
                 hist_deadline = overall_cap
@@ -23956,10 +24400,10 @@ impl P2pManager {
                                         "[Sync] Snapshot history [{},{}] resending to reconnected peer {}",
                                         cur, chunk_end, target_addr
                                     );
-                                    let _ = self.send_message(
-                                        &sent_peer,
-                                        MSG_GET_BLOCKS,
-                                        payload.clone(),
+                                    // ISSUE8-4: explicit reconnect
+                                    // retry always sends (force).
+                                    let _ = self.request_blocks(
+                                        &sent_peer, cur, chunk_end, true,
                                     );
                                     let t = Instant::now();
                                     hist_deadline = overall_cap.min(
@@ -24027,12 +24471,42 @@ impl P2pManager {
             );
             return None;
         }
-        // Verify block hashes and phash links back to tip_block
-        let ordered: Vec<Value> = fetched
-            .iter()
-            .filter(|(&id, _)| id >= start && id <= end)
-            .map(|(_, b)| b.clone())
-            .collect();
+        // ISSUE8-6 anchor: fetched overlap block must be the same
+        // block as the local prefix tip, else the prefix is a
+        // fork and the full window must be refetched/replaced.
+        // Verify block hashes and phash links back to tip_block.
+        let ordered: Vec<Value> = if prefix.len() >= 2 {
+            let tail: Vec<Value> = (missing_start..=end)
+                .filter_map(|id| fetched.get(&id).cloned())
+                .collect();
+            match join_snapshot_prefix_tail(&prefix, &tail, tip_block) {
+                Some(joined) => joined,
+                None => {
+                    let anchor_ok = tail.first().is_some_and(|b| {
+                        b.get("hash").and_then(Value::as_str)
+                            == prefix
+                                .last()
+                                .and_then(|p| p.get("hash").and_then(Value::as_str))
+                    });
+                    if !anchor_ok {
+                        warn!(
+                            "[Sync] Snapshot history prefix anchor mismatch at {}; refetching full window [{},{}]",
+                            missing_start, start, end
+                        );
+                        prefix.clear();
+                        continue 'attempt;
+                    }
+                    warn!("[Sync] Snapshot history prefix/tail join failed; rejecting snapshot");
+                    return None;
+                }
+            }
+        } else {
+            fetched
+                .iter()
+                .filter(|(&id, _)| id >= start && id <= end)
+                .map(|(_, b)| b.clone())
+                .collect()
+        };
 
         let mut ordered = ordered;
         for b in ordered.iter_mut() {
@@ -24102,7 +24576,8 @@ impl P2pManager {
             }
         }
 
-        Some(ordered)
+        return Some(ordered);
+        } // 'attempt
     }
 
     async fn try_snapshot_sync(self: &Arc<Self>, peer_list: &[Arc<PeerHandle>]) -> bool {
@@ -24457,9 +24932,7 @@ impl P2pManager {
             }
             let end = best_h.min(start + (SYNC_BATCH_BLOCKS as u64) - 1);
             let peer = &peers_sorted[(w as usize) % peers_sorted.len()];
-            if let Ok(bytes) = serde_json::to_vec(&json!({ "start": start, "end": end })) {
-                let _ = self.send_message(peer, MSG_GET_BLOCKS, bytes);
-            }
+            let _ = self.request_blocks(peer, start, end, false);
         }
     }
 
@@ -24520,9 +24993,7 @@ impl P2pManager {
                     };
                     if due {
                         let start = local_h.saturating_sub(10);
-                        if let Ok(bytes) = serde_json::to_vec(&json!({ "start": start, "end": local_h - 1 })) {
-                            let _ = self.send_message(&best_peer, MSG_GET_BLOCKS, bytes);
-                        }
+                        let _ = self.request_blocks(&best_peer, start, local_h - 1, false);
                     }
                 }
                 continue;
@@ -24581,11 +25052,7 @@ impl P2pManager {
                         break;
                     }
                     let wend = best_h.min(wstart + (SYNC_BATCH_BLOCKS as u64) - 1);
-                    if let Ok(bytes) =
-                        serde_json::to_vec(&json!({ "start": wstart, "end": wend }))
-                    {
-                        let _ = self.send_message(&best_peer, MSG_GET_BLOCKS, bytes);
-                    }
+                    let _ = self.request_blocks(&best_peer, wstart, wend, false);
                 }
 
                 let mut waited = 0.0f64;
@@ -24610,10 +25077,7 @@ impl P2pManager {
                     let mut rw_waited = 0.0f64;
                     while rw <= end && self.consensus.height() <= start && rw_waited < 30.0 {
                         let cend = end.min(rw + (SYNC_BATCH_BLOCKS as u64) - 1);
-                        if let Ok(bytes) = serde_json::to_vec(&json!({ "start": rw, "end": cend }))
-                        {
-                            let _ = self.send_message(&best_peer, MSG_GET_BLOCKS, bytes);
-                        }
+                        let _ = self.request_blocks(&best_peer, rw, cend, false);
                         let mut cw = 0.0f64;
                         while self.consensus.height() <= start && cw < 8.0 && rw_waited < 30.0 {
                             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -26480,6 +26944,21 @@ use tracing::{debug, info, warn};
 use url::Url;
 
 const SAFE_FRAME_HEADROOM: usize = 65_536;
+
+/// ISSUE8-2: serialize a `MSG_BLOCKS` page directly from the
+/// borrowed slice. `serde_json::to_vec(&json!({"blocks": &blocks}))`
+/// first deep-cloned the whole page into a fresh `Value` (via
+/// `to_value`) and only then serialized the clone. Bytes are
+/// identical: single-key object, same array serialization
+/// (empty page = `{"blocks":[]}`, trimmed page likewise).
+pub fn serialize_blocks_payload(blocks: &[Value]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(1024);
+    out.extend_from_slice(b"{\"blocks\":");
+    serde_json::to_writer(&mut out, &blocks)
+        .map_err(|e| format!("serialize MSG_BLOCKS failed: {e}"))?;
+    out.push(b'}');
+    Ok(out)
+}
 const MAX_CACHED_PEERS_ON_DISK: usize = 512;
 const MAX_PEERS_GOSSIP_COUNT: usize = 100;
 const REGISTRY_MAX_RESPONSE_BYTES: usize = 262_144;
@@ -27191,9 +27670,7 @@ impl SeedManager {
             requested_end
         };
         if max_end < start {
-            let empty = serde_json::to_vec(&json!({ "blocks": [] }))
-                .map_err(|e| format!("serialize empty blocks failed: {e}"))?;
-            return Ok((empty, 0));
+            return Ok((serialize_blocks_payload(&[])?, 0));
         }
 
         let clamped_end = max_end.min(start.saturating_add(SYNC_BATCH_BLOCKS as u64 - 1));
@@ -27244,12 +27721,9 @@ impl SeedManager {
             }
         }
         if blocks.is_empty() {
-            let empty = serde_json::to_vec(&json!({ "blocks": [] }))
-                .map_err(|e| format!("serialize empty blocks failed: {e}"))?;
-            return Ok((empty, 0));
+            return Ok((serialize_blocks_payload(&[])?, 0));
         }
-        let payload = serde_json::to_vec(&json!({ "blocks": &blocks }))
-            .map_err(|e| format!("serialize MSG_BLOCKS failed: {e}"))?;
+        let payload = serialize_blocks_payload(&blocks)?;
         if payload.len() <= max_payload || blocks.len() <= 1 {
             let count = blocks.len();
             return Ok((payload, count));
@@ -27268,8 +27742,7 @@ impl SeedManager {
             keep
         );
         blocks.truncate(keep);
-        let payload = serde_json::to_vec(&json!({ "blocks": &blocks }))
-            .map_err(|e| format!("serialize MSG_BLOCKS failed: {e}"))?;
+        let payload = serialize_blocks_payload(&blocks)?;
         let count = blocks.len();
         Ok((payload, count))
     }
@@ -40123,4 +40596,322 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("[SHUTDOWN] clean exit");
     Ok(())
+}
+
+
+#[cfg(test)]
+mod issue8_tests {
+    use crate::db::Database;
+    use crate::p2p::{
+        join_snapshot_prefix_tail, snapshot_history_reply_matches, BlockReqCoalescer,
+    };
+    use crate::seed::serialize_blocks_payload;
+    use serde_json::{json, Value};
+
+    fn ids(range: std::ops::RangeInclusive<u64>) -> Vec<Value> {
+        range.map(|id| json!({"id": id})).collect()
+    }
+
+    #[test]
+    fn issue8_router_partial_does_not_consume_trimmed_routes() {
+        // Requested 100..=110: later partial must not match...
+        assert!(!snapshot_history_reply_matches(&ids(105..=110), 100, 110));
+        // ...trimmed (frame-budget) reply starting at 100 must.
+        assert!(snapshot_history_reply_matches(&ids(100..=103), 100, 110));
+        assert!(snapshot_history_reply_matches(&ids(100..=110), 100, 110));
+        assert!(snapshot_history_reply_matches(&ids(100..=100), 100, 110));
+        // Empty, out-of-range, and id-less blocks never match.
+        assert!(!snapshot_history_reply_matches(&[], 100, 110));
+        assert!(!snapshot_history_reply_matches(&ids(99..=103), 100, 110));
+        assert!(!snapshot_history_reply_matches(&ids(100..=111), 100, 110));
+        let mut bad = ids(100..=103);
+        bad.push(json!({"hash": "x"}));
+        assert!(!snapshot_history_reply_matches(&bad, 100, 110));
+        let mut bad2 = ids(100..=103);
+        bad2.push(json!({"id": "104"}));
+        assert!(!snapshot_history_reply_matches(&bad2, 100, 110));
+    }
+
+    #[test]
+    fn issue8_serialize_blocks_payload_byte_parity() {
+        let page: Vec<Value> = (0..99)
+            .map(|i| json!({"id": i, "ts": 1_700_000_000.5, "hash": format!("{i:064x}"),
+                            "maze_updates": [{"miner_id": "m\u{1f600}", "new_size": 6}],
+                            "coverage": 0.1, "big": 12345678901234567890u64}))
+            .collect();
+        for blocks in [&[][..], &page[..1], &page[..], &page[..7]] {
+            // Former path: json! deep-clone then serialize.
+            let old = serde_json::to_vec(&json!({ "blocks": blocks })).unwrap();
+            let new = serialize_blocks_payload(blocks).unwrap();
+            assert_eq!(new, old, "byte parity for {} blocks", blocks.len());
+        }
+        assert_eq!(serialize_blocks_payload(&[]).unwrap(), b"{\"blocks\":[]}");
+        // Trimmed page (truncate then serialize) parity.
+        let mut trimmed = page.clone();
+        trimmed.truncate(3);
+        assert_eq!(
+            serialize_blocks_payload(&trimmed).unwrap(),
+            serde_json::to_vec(&json!({ "blocks": &trimmed })).unwrap()
+        );
+    }
+
+    fn stored_block(id: u64) -> Value {
+        json!({
+            "id": id, "ts": 1_700_000_000.0, "phash": "a".repeat(64),
+            "miners": ["PC_A", "PC_B"], "hash": format!("{id:064x}"),
+            "reward": 1_000_000, "tx_count": 1, "merkle_root": "d".repeat(64),
+            "nonce": 0, "difficulty": 0, "version": crate::types::VERSION,
+            "challenge": "", "coverage": 1.0, "total_tx_value": 5,
+            "total_fees": 7, "tx_hashes": ["e".repeat(64)],
+            "finalized": true, "build": "marker-x",
+            "maze_updates": [{"miner_id": "m", "new_size": 6}],
+        })
+    }
+
+    #[test]
+    fn issue8_raw_capture_decode_legacy_override_and_nulls() {
+        let db = Database::open_in_memory().unwrap();
+        db.insert_block(&stored_block(10)).unwrap();
+        db.insert_block(&stored_block(11)).unwrap();
+        // Legacy row: proof overwrites a column field (reward) and
+        // carries hash-bound extras; decode must keep that order.
+        db.exec_sql(
+            "UPDATE blocks SET proof = ?1 WHERE id = 10",
+            &[crate::pg::SqlVal::Text(
+                r#"{"reward":999,"build":"legacy","extra":[1,2]}"#.to_string(),
+            )],
+        )
+        .unwrap();
+        let b = db.get_block_by_id(10).unwrap().unwrap();
+        assert_eq!(b.get("reward").and_then(Value::as_i64), Some(999));
+        assert_eq!(b.get("build").and_then(Value::as_str), Some("legacy"));
+        assert_eq!(b.get("miners").and_then(Value::as_array).map(|a| a.len()), Some(2));
+        let by_hash = db.get_block_by_hash(&format!("{:064x}", 10)).unwrap().unwrap();
+        assert_eq!(by_hash, b);
+        // NULL columns default exactly as the old unpack did.
+        db.exec_sql(
+            "UPDATE blocks SET miners=NULL, merkle_root=NULL, version=NULL, \
+             challenge=NULL, coverage=NULL, tx_hashes=NULL, proof=NULL WHERE id = 11",
+            &[],
+        )
+        .unwrap();
+        let n = db.get_block_by_id(11).unwrap().unwrap();
+        assert_eq!(n.get("miners"), Some(&json!([])));
+        assert_eq!(n.get("merkle_root").and_then(Value::as_str), Some(""));
+        assert_eq!(n.get("version").and_then(Value::as_str), Some(""));
+        assert_eq!(n.get("challenge").and_then(Value::as_str), Some(""));
+        assert_eq!(n.get("coverage").and_then(Value::as_f64), Some(1.0));
+        assert_eq!(n.get("tx_hashes"), Some(&json!([])));
+        assert_eq!(n.get("finalized"), Some(&json!(true)));
+        // Invalid proof / tx_hashes JSON ignored as before.
+        db.exec_sql(
+            "UPDATE blocks SET proof='not json', tx_hashes='[bad' WHERE id = 11",
+            &[],
+        )
+        .unwrap();
+        let n = db.get_block_by_id(11).unwrap().unwrap();
+        assert_eq!(n.get("tx_hashes"), Some(&json!([])));
+        assert_eq!(n.get("reward").and_then(Value::as_i64), Some(1_000_000));
+        // Range: order + contents + missing id.
+        let range = db.get_blocks_range(10, 12, 25).unwrap();
+        assert_eq!(range.len(), 2);
+        assert_eq!(range[0].get("id").and_then(Value::as_u64), Some(10));
+        assert_eq!(range[1].get("id").and_then(Value::as_u64), Some(11));
+        assert!(db.get_block_by_id(999).unwrap().is_none());
+        assert!(db.get_block_by_hash("nope").unwrap().is_none());
+        // Latest / tip refresh still decode the real tip.
+        db.refresh_tip_cache().unwrap();
+        let tip = db.get_latest_block().unwrap().unwrap();
+        assert_eq!(tip.get("id").and_then(Value::as_u64), Some(11));
+    }
+
+    #[test]
+    fn issue8_prepare_cached_lookups_reuse() {
+        // ISSUE8-3: each cached-statement lookup called twice
+        // (second call reuses the cached statement) + miss case.
+        let db = Database::open_in_memory().unwrap();
+        db.exec_sql(
+            "INSERT INTO minermazes (maze_id,minerid,size,walldensityppm,seed,             posx,posy,posz,goalx,goaly,goalz,mazeroot,createdat,updatedat)              VALUES ('mz1','miner1',8,350000,'seed',0,0,0,1,1,1,'root',1.0,2.0)",
+            &[],
+        )
+        .unwrap();
+        db.exec_sql(
+            "INSERT INTO maze_proofs VALUES ('mz1',8,'{\"caught_at_nonce\":1}',10)",
+            &[],
+        )
+        .unwrap();
+        db.exec_sql(
+            "INSERT INTO maze_attestations VALUES ('mz1',8,10,'hash','pub')",
+            &[],
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert_eq!(db.get_maze_by_id("mz1").unwrap().unwrap().size, 8);
+            assert_eq!(db.get_maze_proof("mz1").unwrap().unwrap().new_size, 8);
+            assert_eq!(
+                db.get_maze_proof_for_size("mz1", 8).unwrap().unwrap().updated_block,
+                10
+            );
+            assert_eq!(db.get_maze_attestation("mz1").unwrap().unwrap().last_size, 8);
+        }
+        assert!(db.get_maze_by_id("nope").unwrap().is_none());
+        assert!(db.get_maze_proof("nope").unwrap().is_none());
+        assert!(db.get_maze_proof_for_size("mz1", 9).unwrap().is_none());
+        assert!(db.get_maze_attestation("nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn issue8_coalescer_exact_duplicate_only() {
+        let mut c = BlockReqCoalescer::default();
+        // First send registers; exact duplicate inside TTL coalesces.
+        assert!(c.try_acquire("1.2.3.4:8081", 7, 100, 149, 1000.0));
+        assert!(!c.try_acquire("1.2.3.4:8081", 7, 100, 149, 1001.0));
+        // Fully covered subset coalesces (covering reply imports
+        // every block it asked for)...
+        assert!(!c.try_acquire("1.2.3.4:8081", 7, 100, 124, 1001.0));
+        assert!(!c.try_acquire("1.2.3.4:8081", 7, 110, 120, 1001.0));
+        // ...but partially overlapping (needs the tail), other
+        // peer, and reconnect (new conn_id) are never suppressed.
+        assert!(c.try_acquire("1.2.3.4:8081", 7, 140, 189, 1001.0));
+        assert!(c.try_acquire("5.6.7.8:8081", 7, 100, 149, 1001.0));
+        assert!(c.try_acquire("1.2.3.4:8081", 8, 100, 149, 1001.0));
+        // TTL expiry re-allows (lost reply cannot suppress retry).
+        assert!(c.try_acquire("1.2.3.4:8081", 7, 100, 149, 1008.1));
+        assert!(!c.try_acquire("1.2.3.4:8081", 7, 100, 149, 1009.0));
+        // Trimmed reply 100..=103 clears overlapping entries for
+        // that peer only; the other peer's entry survives.
+        c.complete_reply("1.2.3.4:8081", 100, 103);
+        assert!(c.try_acquire("1.2.3.4:8081", 7, 100, 149, 1008.5));
+        assert!(!c.try_acquire("5.6.7.8:8081", 7, 100, 149, 1008.5));
+        // Non-overlapping reply clears nothing.
+        c.complete_reply("1.2.3.4:8081", 500, 549);
+        assert!(!c.try_acquire("1.2.3.4:8081", 7, 100, 149, 1008.6));
+        // Release (enqueue failure) re-allows immediately.
+        c.release("1.2.3.4:8081", 7, 100, 149);
+        assert!(c.try_acquire("1.2.3.4:8081", 7, 100, 149, 1008.7));
+        // Malformed range fails open and registers nothing.
+        let before = c.len();
+        assert!(c.try_acquire("1.2.3.4:8081", 7, 149, 100, 1008.7));
+        assert_eq!(c.len(), before);
+    }
+
+    fn chained_block(id: u64, phash: &str, tag: &str) -> Value {
+        let mut b = json!({
+            "id": id, "ts": 1_700_000_000.0 + id as f64, "phash": phash,
+            "miners": [], "reward": 1_000_000, "tx_count": 0,
+            "merkle_root": "d".repeat(64), "nonce": 0, "difficulty": 0,
+            "version": crate::types::VERSION, "challenge": tag,
+            "coverage": 1.0, "total_tx_value": 0, "total_fees": 0,
+            "tx_hashes": [], "finalized": true,
+            "build": crate::types::BUILD_MARKER,
+            "build_marker": crate::types::BUILD_MARKER,
+        });
+        let h = crate::crypto::calculate_block_hash_value(&b);
+        b.as_object_mut().unwrap().insert("hash".into(), json!(h));
+        b
+    }
+
+    #[test]
+    fn issue8_prefix_tail_join_anchor_and_fork() {
+        // Canon chain 100..=110, tip 111.
+        let mut canon: Vec<Value> = Vec::new();
+        let mut ph = "0".repeat(64);
+        for id in 100..=111u64 {
+            let b = chained_block(id, &ph, "canon");
+            ph = b.get("hash").and_then(Value::as_str).unwrap().to_string();
+            canon.push(b);
+        }
+        let tip = canon[11].clone();
+        // Prefix 100..=108 reused, tail fetched 108..=110 (overlap).
+        let joined = join_snapshot_prefix_tail(&canon[..9], &canon[8..11], &tip)
+            .expect("anchored prefix joins");
+        assert_eq!(joined.len(), 11);
+        assert_eq!(joined, canon[..11].to_vec());
+        // Fork prefix: same ids, different hashes -> anchor
+        // mismatch -> None (caller refetches full window).
+        let mut fork: Vec<Value> = Vec::new();
+        let mut fph = "0".repeat(64);
+        for id in 100..=108u64 {
+            let b = chained_block(id, &fph, "fork");
+            fph = b.get("hash").and_then(Value::as_str).unwrap().to_string();
+            fork.push(b);
+        }
+        assert!(join_snapshot_prefix_tail(&fork, &canon[8..11], &tip).is_none());
+        // Gap in tail, wrong tip, tiny prefix, empty tail: None.
+        assert!(join_snapshot_prefix_tail(&canon[..9], &canon[9..11], &tip).is_none());
+        assert!(join_snapshot_prefix_tail(&canon[..9], &canon[8..11], &canon[10]).is_none());
+        assert!(join_snapshot_prefix_tail(&canon[..1], &canon[..11], &tip).is_none());
+        assert!(join_snapshot_prefix_tail(&canon[..9], &[], &tip).is_none());
+        // Divergence after anchor (tail fork) fails phash/tip join.
+        let mut tail_fork = vec![canon[8].clone()];
+        let mut tph = canon[8].get("hash").and_then(Value::as_str).unwrap().to_string();
+        for id in 109..=110u64 {
+            let b = chained_block(id, &tph, "tailfork");
+            tph = b.get("hash").and_then(Value::as_str).unwrap().to_string();
+            tail_fork.push(b);
+        }
+        assert!(join_snapshot_prefix_tail(&canon[..9], &tail_fork, &tip).is_none());
+    }
+}
+
+#[cfg(test)]
+mod p2p_wedge_tests {
+    use crate::config::NodeConfig;
+    use crate::consensus::ConsensusEngine;
+    use crate::db::Database;
+    use crate::maze::MazeCache;
+    use crate::mempool::Mempool;
+    use crate::state::StateEngine;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn engine() -> ConsensusEngine {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let state = Arc::new(StateEngine::new(Arc::clone(&db)));
+        ConsensusEngine::new(
+            db, state, Arc::new(MazeCache::new(64)),
+            Arc::new(Mempool::new(100, 60, 1.1)), NodeConfig::default_with_data_dir(std::path::PathBuf::from("/tmp")),
+        )
+    }
+
+    #[test]
+    fn wedge_entry_verdict_exact_and_cached() {
+        let c = engine();
+        // Invalid size entry: deterministic failure, cached.
+        let bad = json!({"maze_id":"m1","miner_id":"PC_A","new_size":999,"seed":"aa"});
+        let e1 = c.verify_entry_cached(16627, &bad, "maze_update").unwrap_err();
+        let e2 = c.verify_entry_cached(16627, &bad, "maze_update").unwrap_err();
+        assert_eq!(e1, e2);
+        // Different entry (density differs) must not inherit
+        // a verdict from the old incomplete valid_catch key.
+        let bad2 = json!({"maze_id":"m1","miner_id":"PC_A","new_size":6,"seed":"aa","new_density":1});
+        assert!(c.verify_entry_cached(16627, &bad2, "maze_update").is_err());
+        // Different block id re-evaluates (no cross-height pin).
+        assert!(c.verify_entry_cached(16628, &bad, "maze_update").is_err());
+    }
+
+    #[test]
+    fn wedge_import_reject_context_bound() {
+        let c = engine();
+        let block = json!({"id":16627,"hash":"ab".repeat(32),"phash":"cd".repeat(32),"ts":1.0});
+        assert!(c.import_reject_cached(&block).is_none());
+        c.note_import_reject_block(&block, "state_root mismatch");
+        assert_eq!(c.import_reject_cached(&block).as_deref(), Some("state_root mismatch"));
+        // Same claimed hash, different content: computed hash
+        // differs, must not inherit the reject verdict.
+        let other = json!({"id":16627,"hash":"ab".repeat(32),"phash":"cd".repeat(32),"ts":2.0});
+        assert!(c.import_reject_cached(&other).is_none());
+    }
+
+    #[test]
+    fn wedge_evict_quarter_not_clear_all() {
+        let mut m: std::collections::HashMap<String, String> = (0..20000)
+            .map(|i| (i.to_string(), "x".to_string())).collect();
+        ConsensusEngine::wedge_evict_quarter(&mut m);
+        assert_eq!(m.len(), 15000);
+        let mut s: std::collections::HashSet<String> = (0..20000)
+            .map(|i| i.to_string()).collect();
+        ConsensusEngine::wedge_evict_quarter_set(&mut s);
+        assert_eq!(s.len(), 15000);
+    }
 }
