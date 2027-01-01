@@ -2204,7 +2204,10 @@ use crate::mempool::{
     next_base_fee_from_parent, shadow_replay_txs, tx_envelope_hash_matches, validate_tx_pricing,
     verify_tx_signature, Mempool,
 };
-use crate::state::{state_root_from_snapshot, value_as_i64, StateEngine};
+use crate::state::{
+    state_root_from_snapshot, validate_account_nonces_against_window, value_as_i64,
+    StateEngine,
+};
 use crate::svf::{compute_block_evidence, epoch_root_if_complete, svf_active_at, SvfBlockEvidence, SVF_EPOCH_BLOCKS};
 use crate::types::{
     dir_delta, get_block_reward, r64_ghost_avg_half_steps, MazeAttestation, MazeRow,
@@ -5691,7 +5694,21 @@ impl ConsensusEngine {
         // full apply-time re-check: (tip, hash, votes_for,
         // votes_total, majority, no_progress_s).
         quorum: (Option<i64>, String, usize, usize, bool, f64),
+        // ISSUE11: cleaned account_nonces sidecar for `height` from
+        // the serving peer, or None (old peer / no sidecar) to
+        // reconstruct on apply from local transactions <= height
+        // merged with this verified history+tip window (Phase1b), so
+        // a fresh join from an old peer still gets window senders
+        // exact.
+        account_nonces: Option<&BTreeMap<String, u64>>,
     ) -> Result<(), String> {
+        // ISSUE11: cross-check the sidecar against the verified
+        // history+tip window BEFORE replacing/deleting anything; a
+        // mismatch rejects the whole snapshot.
+        if let Some(nonces) = account_nonces {
+            validate_account_nonces_against_window(
+                nonces, history_blocks, tip_block)?;
+        }
         let _guard = self.begin_import_guard();
         // ROLLBACK181 apply-time full re-check (supersedes the
         // STALL15955 floor-only re-check): history fetch takes time
@@ -5819,7 +5836,16 @@ impl ConsensusEngine {
             return Err(format!("snapshot tip {height} failed verification: {err}"));
         }
 
-        let minted = match self.state.apply_snapshot(snapshot, height, Some(tip_block)) {
+        // ISSUE11 Phase1b: verified history+tip window for the
+        // absent-sidecar reconstruction merge (ignored when a
+        // sidecar is present).
+        let window_blocks: Vec<&Value> = history_blocks
+            .iter()
+            .chain(std::iter::once(tip_block))
+            .collect();
+        let minted = match self.state.apply_snapshot(
+            snapshot, height, Some(tip_block), account_nonces,
+            Some(&window_blocks)) {
             Ok(m) => m,
             Err(err) => {
                 rollback(&self.db, &originals);
@@ -23587,7 +23613,15 @@ impl P2pManager {
                                                 if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&snap_row.snapshot_data) {
                                                     let btree: BTreeMap<String, Value> = map.into_iter().collect();
                                                     let tip_b = db.get_block_by_id(common).ok().flatten();
-                                                    let _ = consensus.state.apply_snapshot(&btree, common, tip_b.as_ref());
+                                                    // ISSUE11: no sidecar and no window on
+                                                    // fork rewind -- reconstruct nonces
+                                                    // from local txs <= common only.
+                                                    // delete_blocks_after(common)
+                                                    // above removes only block rows, not
+                                                    // transactions rows, and the rebuild
+                                                    // query is bounded <= common anyway,
+                                                    // so fork txs above common cannot leak.
+                                                    let _ = consensus.state.apply_snapshot(&btree, common, tip_b.as_ref(), None, None);
                                                 }
                                             } else if common == 0 {
                                                 let gen_alloc = db
@@ -24192,6 +24226,44 @@ impl P2pManager {
                     continue;
                 }
 
+                // ISSUE11: account_nonces sidecar, only when labelled
+                // for exactly this snapshot height. Absent (old peer)
+                // or labelled for another height = None (reconstruct
+                // locally on apply); present-but-malformed = reject
+                // this snapshot and try the next peer.
+                let account_nonces: Option<BTreeMap<String, u64>> =
+                    match resp.get("account_nonces") {
+                        Some(raw)
+                            if resp
+                                .get("account_nonces_height")
+                                .and_then(Value::as_u64)
+                                == Some(h) =>
+                        {
+                            match crate::state::clean_account_nonces_value(raw)
+                            {
+                                Ok(clean) => Some(clean),
+                                Err(e) => {
+                                    warn!(
+                                        "[Sync] Snapshot account_nonces                                          malformed from {}: {e} -- rejecting",
+                                        peer.address
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                        _ => None,
+                    };
+                // Cleaned sidecar object to keep in the hot cache for
+                // re-serving (None when the peer sent none).
+                let account_nonces_value: Option<Value> =
+                    account_nonces.as_ref().map(|m| {
+                        Value::Object(
+                            m.iter()
+                                .map(|(w, n)| (w.clone(), Value::from(*n)))
+                                .collect(),
+                        )
+                    });
+
                 let Some((q_bid, q_hash, q_votes_for, q_votes_total, q_majority)) =
                     self.request_tip_quorum(peer_list).await else {
                     warn!("[Sync] Tip quorum unavailable; skipping snapshot");
@@ -24282,7 +24354,8 @@ impl P2pManager {
                         consensus.set_genesis_hash(&gh_owned);
                     }
                     consensus.apply_verified_snapshot(
-                        &snap_map, h, &tip_clone, &hist_blocks, quorum_arg)
+                        &snap_map, h, &tip_clone, &hist_blocks, quorum_arg,
+                        account_nonces.as_ref())
                 })
                 .await;
 
@@ -24300,6 +24373,7 @@ impl P2pManager {
                             snap_val,
                             Some(tip_block),
                             snap_gh,
+                            account_nonces_value,
                         );
                         self.health.record_block();
                         self.miner_hub
@@ -26890,19 +26964,36 @@ impl SeedManager {
         snapshot: Value,
         tip_block: Option<&Value>,
         genesis_hash: &str,
+        // ISSUE11: account_nonces sidecar object for `height` as
+        // received from the serving peer (already cleaned/validated),
+        // so re-serving this snapshot keeps it. None = no sidecar in
+        // the hot cache; the next receiver reconstructs from its
+        // local transactions table instead.
+        account_nonces: Option<Value>,
     ) {
         // MEMLEAK-1: memo held a second full snapshot Value beside the
         // pre-serialized payload; only keep it when no payload is built.
         let mut memo_needed = true;
         if let Some(tip) = tip_block {
             if !genesis_hash.is_empty() && genesis_hash.len() == 64 {
-                let resp = json!({
+                let mut resp = json!({
                     "height": height,
                     "genesis_hash": genesis_hash,
                     "state_root": state_root,
                     "snapshot": snapshot,
                     "tip_block": tip,
                 });
+                // ISSUE11 sidecar beside (never inside) the snapshot:
+                // state root / consensus unchanged, old peers ignore it.
+                if let Some(nonces) = account_nonces {
+                    if let Some(obj) = resp.as_object_mut() {
+                        obj.insert("account_nonces".to_string(), nonces);
+                        obj.insert(
+                            "account_nonces_height".to_string(),
+                            Value::from(height),
+                        );
+                    }
+                }
                 if let Ok(bytes) = serde_json::to_vec(&resp) {
                     if bytes.len() < P2P_MAX_MESSAGE_BYTES - SAFE_FRAME_HEADROOM {
                         *self.snapshot_cache.write() = Some(CachedSnapshot {
@@ -27028,13 +27119,38 @@ impl SeedManager {
             .filter(|h| h.len() == 64)
             .unwrap_or_else(|| genesis_hash_fallback.to_string());
 
-        let resp = json!({
+        // ISSUE11: serve the account_nonces sidecar for this tip
+        // beside the snapshot. The DB tip is tip_id (checked against
+        // the hot cache / latest block above), so the rows are the
+        // next_nonces as of tip_id. On a DB read error serve without
+        // a sidecar (receiver reconstructs) rather than not serving.
+        let account_nonces = db
+            .get_all_account_nonces()
+            .map(|rows| crate::state::account_nonces_sidecar_value(&rows))
+            .ok()
+            // A block sealing concurrently would make these rows newer
+            // than tip_id; only label them account_nonces_height=tip_id
+            // if the DB tip is still tip_id, else serve no sidecar.
+            .filter(|_| {
+                db.get_tip_id_and_hash()
+                    .is_some_and(|(id, hash)| id == tip_id && hash == tip_hash)
+            });
+        let mut resp = json!({
             "height": tip_id,
             "genesis_hash": genesis_hash,
             "state_root": recomputed_root,
             "snapshot": snapshot_val,
             "tip_block": tip_block,
         });
+        if let Some(nonces) = account_nonces {
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("account_nonces".to_string(), nonces);
+                obj.insert(
+                    "account_nonces_height".to_string(),
+                    Value::from(tip_id),
+                );
+            }
+        }
         let bytes = serde_json::to_vec(&resp)
             .map_err(|e| format!("failed to serialize MSG_SNAPSHOT: {e}"))?;
         if bytes.len() >= P2P_MAX_MESSAGE_BYTES - SAFE_FRAME_HEADROOM {
@@ -29196,6 +29312,227 @@ pub fn reconcile_svf_epoch_from_blocks(db: &Database, epoch_id: u64) -> bool {
         crate::svf::SVF_EPOCH_BLOCKS as i64, 1).is_ok()
 }
 
+
+// --- ISSUE11 Phase1: snapshot account_nonces sidecar ---------------------
+// build_state_snapshot (the state-root-committed snapshot) does not carry
+// account_nonces, so a snapshot-applied node kept fresh-0 / stale nonces
+// and then rejected every later tx from an established sender (nonce
+// mismatch) or accepted replays. Phase1 carries the nonces BESIDE the
+// snapshot in the MSG_SNAPSHOT response ("account_nonces" +
+// "account_nonces_height"): no consensus/root/marker change, old peers
+// ignore the extra fields, and a receiver with no sidecar reconstructs
+// from its local transactions table bounded by the snapshot height,
+// merged (Phase1b) with the verified history+tip window txs so a fresh
+// join from an old peer gets window senders exact; senders whose last
+// tx predates the window remain unknown without a sidecar.
+
+/// Sanity cap on a sidecar next_nonce (also the serve-side filter).
+pub const ACCOUNT_NONCE_MAX_NEXT: u64 = 10_000_000;
+
+fn valid_account_nonce_wallet(w: &str) -> bool {
+    w.len() == 42
+        && w.starts_with("0x")
+        && w[2..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Clean a wire "account_nonces" value into wallet_lower -> next_nonce.
+/// Any malformed entry (non-object, bad wallet, non-integer / zero /
+/// over-cap next, conflicting case-duplicates) is an Err: the caller
+/// treats it as a mismatch and rejects the snapshot rather than
+/// applying a partially trusted nonce set.
+pub fn clean_account_nonces_value(
+    v: &Value,
+) -> Result<BTreeMap<String, u64>, String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "account_nonces is not an object".to_string())?;
+    let mut out: BTreeMap<String, u64> = BTreeMap::new();
+    for (wallet, next) in obj {
+        let lower = wallet.to_ascii_lowercase();
+        if !valid_account_nonce_wallet(&lower) {
+            return Err(format!("account_nonces: invalid wallet {wallet}"));
+        }
+        let next = next
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= ACCOUNT_NONCE_MAX_NEXT)
+            .ok_or_else(|| {
+                format!("account_nonces: invalid next_nonce for {lower}")
+            })?;
+        match out.get(&lower) {
+            Some(&prev) if prev != next => {
+                return Err(format!(
+                    "account_nonces: conflicting duplicates for {lower}"
+                ));
+            }
+            _ => {
+                out.insert(lower, next);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Same cleaning for an already-parsed map (apply-side defense in depth).
+pub fn clean_account_nonces_map(
+    map: &BTreeMap<String, u64>,
+) -> Result<BTreeMap<String, u64>, String> {
+    let mut out: BTreeMap<String, u64> = BTreeMap::new();
+    for (wallet, &next) in map {
+        let lower = wallet.to_ascii_lowercase();
+        if !valid_account_nonce_wallet(&lower)
+            || next == 0
+            || next > ACCOUNT_NONCE_MAX_NEXT
+        {
+            return Err(format!(
+                "account_nonces: invalid entry {wallet} -> {next}"
+            ));
+        }
+        match out.get(&lower) {
+            Some(&prev) if prev != next => {
+                return Err(format!(
+                    "account_nonces: conflicting duplicates for {lower}"
+                ));
+            }
+            _ => {
+                out.insert(lower, next);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Serve-side sidecar object from `db.get_all_account_nonces()` rows:
+/// wallet_lower -> next_nonce, next > 0 only (0 is the implicit
+/// default), invalid/over-cap rows dropped, case-duplicates keep max.
+pub fn account_nonces_sidecar_value(rows: &[(String, u64)]) -> Value {
+    let mut map: BTreeMap<String, u64> = BTreeMap::new();
+    for (wallet, next) in rows {
+        let lower = wallet.to_ascii_lowercase();
+        if !valid_account_nonce_wallet(&lower)
+            || *next == 0
+            || *next > ACCOUNT_NONCE_MAX_NEXT
+        {
+            continue;
+        }
+        let e = map.entry(lower).or_insert(0);
+        *e = (*e).max(*next);
+    }
+    Value::Object(
+        map.into_iter()
+            .map(|(w, n)| (w, Value::from(n)))
+            .collect(),
+    )
+}
+
+/// Cross-check a cleaned sidecar against the verified history+tip
+/// window: every sender appearing in the window must have sidecar
+/// next == (max window nonce for that sender) + 1 exactly. The window
+/// ends at the snapshot tip, so a window sender's latest tx is in the
+/// window and this equality is exact, not a lower bound. Senders
+/// absent from the window are not checkable here (their sidecar value
+/// is trusted as far as the snapshot itself is). A window sender
+/// missing from the sidecar is a mismatch (implicit next 0).
+pub fn validate_account_nonces_against_window(
+    nonces: &BTreeMap<String, u64>,
+    history_blocks: &[Value],
+    tip_block: &Value,
+) -> Result<(), String> {
+    let mut window_max: BTreeMap<String, u64> = BTreeMap::new();
+    for block in history_blocks.iter().chain(std::iter::once(tip_block)) {
+        let Some(txs) = block.get("transactions").and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for tx in txs {
+            let from = tx
+                .get("from_wallet")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !valid_account_nonce_wallet(&from) {
+                continue;
+            }
+            let nonce = tx.get("nonce").and_then(Value::as_u64).ok_or_else(|| {
+                format!(
+                    "account_nonces: window tx from {from} has no valid nonce"
+                )
+            })?;
+            let e = window_max.entry(from).or_insert(0);
+            *e = (*e).max(nonce);
+        }
+    }
+    for (wallet, max_nonce) in &window_max {
+        let expected = max_nonce.saturating_add(1);
+        match nonces.get(wallet) {
+            Some(&next) if next == expected => {}
+            Some(&next) => {
+                return Err(format!(
+                    "account_nonces mismatch for {wallet}: sidecar next={next} \
+                     but window max nonce={max_nonce} (expected {expected})"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "account_nonces mismatch for {wallet}: missing from \
+                     sidecar but window max nonce={max_nonce} \
+                     (expected {expected})"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// ISSUE11 Phase1b: next_nonce per sender from verified window
+/// (history+tip) txs alone: wallet_lower -> max window nonce + 1.
+/// Merged by max into the local-transactions reconstruction when no
+/// sidecar arrived, so window senders are exact even on a fresh join
+/// with an empty local transactions table. Blocks labelled above
+/// `height` are skipped (same bound as the local query); malformed
+/// senders/nonces and over-cap next values are skipped, never an
+/// error -- the absent-sidecar path must not get stricter than the
+/// local-only reconstruction it extends.
+fn window_next_nonces(
+    window_blocks: &[&Value],
+    height: u64,
+) -> BTreeMap<String, u64> {
+    let mut out: BTreeMap<String, u64> = BTreeMap::new();
+    for block in window_blocks {
+        if block
+            .get("id")
+            .and_then(Value::as_u64)
+            .is_some_and(|id| id > height)
+        {
+            continue;
+        }
+        let Some(txs) = block.get("transactions").and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for tx in txs {
+            let from = tx
+                .get("from_wallet")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !valid_account_nonce_wallet(&from) {
+                continue;
+            }
+            let Some(next) = tx
+                .get("nonce")
+                .and_then(Value::as_u64)
+                .map(|nonce| nonce.saturating_add(1))
+                .filter(|next| *next <= ACCOUNT_NONCE_MAX_NEXT)
+            else {
+                continue;
+            };
+            let e = out.entry(from).or_insert(0);
+            *e = (*e).max(next);
+        }
+    }
+    out
+}
+
 pub fn build_state_snapshot(
     db: &Database,
     block_id: u64,
@@ -29396,7 +29733,28 @@ pub fn apply_state_snapshot(
     snapshot: &BTreeMap<String, Value>,
     height: u64,
     tip_block: Option<&Value>,
+    // ISSUE11: cleaned sidecar nonces for `height`, or None to
+    // reconstruct from the local transactions table (<= height).
+    account_nonces: Option<&BTreeMap<String, u64>>,
+    // ISSUE11 Phase1b: verified history+tip window blocks, merged
+    // (max next per sender) into that reconstruction when the
+    // sidecar is absent; ignored when a sidecar is present. None
+    // (fork rewind) keeps the local-only reconstruction.
+    window_blocks: Option<&[&Value]>,
 ) -> Result<u64, String> {
+    // ISSUE11: validate before touching the DB so a malformed sidecar
+    // aborts the whole apply, never a half-written nonce set.
+    let account_nonces = match account_nonces {
+        Some(map) => Some(clean_account_nonces_map(map)?),
+        None => None,
+    };
+    // ISSUE11 Phase1b: window next-nonces, only for the
+    // absent-sidecar reconstruction; sidecar path unchanged.
+    let window_nonces: BTreeMap<String, u64> =
+        match (&account_nonces, window_blocks) {
+            (None, Some(blocks)) => window_next_nonces(blocks, height),
+            _ => BTreeMap::new(),
+        };
     let now = unix_now_i64();
     let root = state_root_from_snapshot(snapshot);
     let snap_json =
@@ -29570,6 +29928,87 @@ pub fn apply_state_snapshot(
         ] {
             conn.execute(&format!("DELETE FROM {table}"), [])
                 .map_err(|e| db_err(&format!("clear {table}"), e))?;
+        }
+
+        // ISSUE11: account_nonces is snapshot state too -- replace it
+        // atomically in this same transaction. With a sidecar, insert
+        // it verbatim (already cleaned); without one (old peer / fork
+        // rewind), reconstruct from local confirmed tx rows bounded by
+        // the snapshot height so stale rows above it cannot leak in,
+        // merged by max next per sender with the verified window txs
+        // (Phase1b; empty on fork rewind).
+        // transactions columns verified against the schema above:
+        // from_wallet TEXT, nonce INTEGER, block_id INTEGER (-1 =
+        // pending, excluded by block_id >= 0).
+        conn.execute("DELETE FROM account_nonces", [])
+            .map_err(|e| db_err("clear account_nonces", e))?;
+        match &account_nonces {
+            Some(nonces) => {
+                let mut stmt = conn
+                    .prepare(
+                        "INSERT OR REPLACE INTO account_nonces \
+                         (wallet, next_nonce) VALUES (?1, ?2)",
+                    )
+                    .map_err(|e| db_err("prepare account_nonces", e))?;
+                for (wallet, next) in nonces {
+                    stmt.execute(rusqlite::params![wallet, *next as i64])
+                        .map_err(|e| db_err("insert account_nonces", e))?;
+                }
+            }
+            None => {
+                let rows: Vec<(String, i64)> = {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT LOWER(from_wallet), MAX(nonce) + 1 \
+                             FROM transactions \
+                             WHERE block_id >= 0 AND block_id <= ?1 \
+                             GROUP BY LOWER(from_wallet)",
+                        )
+                        .map_err(|e| db_err("prepare nonce reconstruct", e))?;
+                    let mapped = stmt
+                        .query_map(rusqlite::params![height as i64], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                            ))
+                        })
+                        .map_err(|e| db_err("query nonce reconstruct", e))?;
+                    let mut out = Vec::new();
+                    for r in mapped {
+                        out.push(
+                            r.map_err(|e| db_err("row nonce reconstruct", e))?,
+                        );
+                    }
+                    out
+                };
+                // ISSUE11 Phase1b: max-merge local rows with the
+                // verified window next-nonces (already filtered);
+                // either source alone keeps its previous meaning.
+                let mut merged: BTreeMap<String, u64> = BTreeMap::new();
+                for (wallet, next) in rows {
+                    if valid_account_nonce_wallet(&wallet)
+                        && next > 0
+                        && next <= ACCOUNT_NONCE_MAX_NEXT as i64
+                    {
+                        let e = merged.entry(wallet).or_insert(0);
+                        *e = (*e).max(next as u64);
+                    }
+                }
+                for (wallet, next) in &window_nonces {
+                    let e = merged.entry(wallet.clone()).or_insert(0);
+                    *e = (*e).max(*next);
+                }
+                let mut stmt = conn
+                    .prepare(
+                        "INSERT OR REPLACE INTO account_nonces \
+                         (wallet, next_nonce) VALUES (?1, ?2)",
+                    )
+                    .map_err(|e| db_err("prepare account_nonces", e))?;
+                for (wallet, next) in merged {
+                    stmt.execute(rusqlite::params![wallet, next as i64])
+                        .map_err(|e| db_err("insert account_nonces", e))?;
+                }
+            }
         }
 
         {
@@ -29930,8 +30369,14 @@ impl StateEngine {
         snapshot: &BTreeMap<String, Value>,
         height: u64,
         tip_block: Option<&Value>,
+        account_nonces: Option<&BTreeMap<String, u64>>,
+        // ISSUE11 Phase1b: verified history+tip window for the
+        // absent-sidecar reconstruction merge; None = local only.
+        window_blocks: Option<&[&Value]>,
     ) -> Result<u64, String> {
-        apply_state_snapshot(&self.db, snapshot, height, tip_block)
+        apply_state_snapshot(
+            &self.db, snapshot, height, tip_block, account_nonces,
+            window_blocks)
     }
 
     pub fn save_snapshot_row(
@@ -29959,6 +30404,227 @@ impl StateEngine {
     }
 }
 
+
+
+#[cfg(test)]
+mod issue11_account_nonces_tests {
+    use super::*;
+
+    const W1: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const W2: &str = "0x2222222222222222222222222222222222222222";
+    const W1_UP: &str = "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    fn block_with_txs(id: u64, txs: Vec<Value>) -> Value {
+        json!({"id": id, "transactions": txs})
+    }
+    fn tx(from: &str, nonce: u64) -> Value {
+        json!({"from_wallet": from, "nonce": nonce})
+    }
+
+    #[test]
+    fn clean_value_lowercases_and_accepts() {
+        let raw = json!({
+            "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA": 3,
+            W2: 1,
+        });
+        let clean = clean_account_nonces_value(&raw).unwrap();
+        assert_eq!(
+            clean.get("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            Some(&3)
+        );
+        assert_eq!(clean.get(W2), Some(&1));
+        // Empty object is a valid (all-zero) sidecar.
+        assert!(clean_account_nonces_value(&json!({})).unwrap().is_empty());
+        // Same-value case duplicates collapse.
+        let dup = json!({
+            "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA": 3,
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": 3,
+        });
+        assert_eq!(clean_account_nonces_value(&dup).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn clean_value_rejects_malformed() {
+        for raw in [
+            json!([1, 2]),                              // not an object
+            json!({"0x1234": 1}),                       // short wallet
+            json!({W1: 0}),                             // zero next
+            json!({W1: ACCOUNT_NONCE_MAX_NEXT + 1}),    // over cap
+            json!({W1: -1}),                            // negative
+            json!({W1: 1.5}),                           // float
+            json!({W1: "3"}),                           // string
+            json!({                                     // conflicting dup
+                "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA": 3,
+                "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": 4,
+            }),
+        ] {
+            assert!(
+                clean_account_nonces_value(&raw).is_err(),
+                "must reject {raw}"
+            );
+        }
+        // Cap boundary itself is accepted.
+        assert!(clean_account_nonces_value(
+            &json!({W1: ACCOUNT_NONCE_MAX_NEXT})).is_ok());
+    }
+
+    #[test]
+    fn sidecar_value_filters_and_keeps_max() {
+        let rows = vec![
+            (W1.to_string(), 5),
+            (W1_UP.to_string(), 7), // case dup: max wins
+            (W2.to_string(), 0),    // zero dropped (implicit default)
+            ("0x1234".to_string(), 9),
+            ("0x3333333333333333333333333333333333333333".to_string(),
+             ACCOUNT_NONCE_MAX_NEXT + 1),
+        ];
+        let v = account_nonces_sidecar_value(&rows);
+        assert_eq!(v, json!({W1: 7}));
+    }
+
+    #[test]
+    fn window_match_and_mismatch() {
+        let hist = vec![
+            block_with_txs(8, vec![tx(W1, 0), tx(W1, 1)]),
+            block_with_txs(9, vec![tx(W2, 4)]),
+        ];
+        let tip = block_with_txs(10, vec![tx(W1, 2)]);
+        let mut ok: BTreeMap<String, u64> = BTreeMap::new();
+        ok.insert(W1.to_string(), 3); // max window nonce 2 + 1
+        ok.insert(W2.to_string(), 5);
+        // Extra non-window sender is not checkable, allowed.
+        ok.insert(
+            "0x3333333333333333333333333333333333333333".to_string(), 9);
+        assert!(validate_account_nonces_against_window(&ok, &hist, &tip)
+            .is_ok());
+
+        // Too high, too low, and missing window sender all mismatch.
+        for bad_next in [2u64, 4] {
+            let mut bad = ok.clone();
+            bad.insert(W1.to_string(), bad_next);
+            assert!(validate_account_nonces_against_window(
+                &bad, &hist, &tip).is_err());
+        }
+        let mut missing = ok.clone();
+        missing.remove(W2);
+        assert!(validate_account_nonces_against_window(
+            &missing, &hist, &tip).is_err());
+
+        // No window txs: any cleaned sidecar passes.
+        let empty_hist = vec![block_with_txs(9, vec![])];
+        let empty_tip = block_with_txs(10, vec![]);
+        assert!(validate_account_nonces_against_window(
+            &ok, &empty_hist, &empty_tip).is_ok());
+    }
+
+    fn minimal_snapshot(height: u64) -> BTreeMap<String, Value> {
+        let mut m = BTreeMap::new();
+        m.insert(format!("height:{height}"), json!(height));
+        m.insert(format!("bal:{W1}"), json!(1000));
+        m
+    }
+
+    #[test]
+    fn apply_with_sidecar_clears_stale_and_sets_fresh() {
+        let db = Database::open_in_memory().unwrap();
+        // Stale pre-snapshot nonce for W1; fresh node would read 0.
+        db.set_account_nonce(W1, 7).unwrap();
+        let mut sidecar: BTreeMap<String, u64> = BTreeMap::new();
+        sidecar.insert(W2.to_string(), 3);
+        // Phase1b: a window is ignored when a sidecar is present --
+        // the sidecar path stays verbatim.
+        let hist = block_with_txs(9, vec![tx(W1, 5), tx(W2, 10)]);
+        let tip = block_with_txs(10, vec![]);
+        let window: Vec<&Value> = vec![&hist, &tip];
+        apply_state_snapshot(
+            &db, &minimal_snapshot(10), 10, None, Some(&sidecar),
+            Some(&window)).unwrap();
+        assert_eq!(db.get_account_nonce(W1).unwrap(), 0, "stale cleared");
+        assert_eq!(db.get_account_nonce(W2).unwrap(), 3, "sidecar applied");
+    }
+
+    #[test]
+    fn apply_without_sidecar_reconstructs_bounded_by_height() {
+        let db = Database::open_in_memory().unwrap();
+        db.set_account_nonce(W2, 99).unwrap(); // stale, must be replaced
+        let insert = |hash: &str, from: &str, nonce: u64, block_id: i64| {
+            let row: crate::types::Transaction =
+                serde_json::from_value(json!({
+                    "tx_hash": hash, "from_wallet": from,
+                    "to_wallet": W2, "nonce": nonce, "block_id": block_id,
+                })).unwrap();
+            db.upsert_transaction(&row).unwrap();
+        };
+        insert("a".repeat(64).as_str(), W1, 0, 5);
+        // Mixed-case sender groups with the lowercase rows.
+        insert("b".repeat(64).as_str(), W1_UP, 1, 9);
+        insert("c".repeat(64).as_str(), W1, 2, 11); // above height: out
+        insert("d".repeat(64).as_str(), W2, 0, -1); // pending: out
+        // No window (fork rewind shape): local-only reconstruction.
+        apply_state_snapshot(
+            &db, &minimal_snapshot(10), 10, None, None, None).unwrap();
+        assert_eq!(db.get_account_nonce(W1).unwrap(), 2);
+        assert_eq!(db.get_account_nonce(W2).unwrap(), 0, "stale cleared");
+    }
+
+    #[test]
+    fn apply_without_sidecar_merges_verified_window_txs() {
+        // Phase1b fresh join from an old peer: no sidecar, (nearly)
+        // empty local transactions -- window senders must still land
+        // exact, merged by max with whatever local rows exist.
+        const W3: &str = "0x3333333333333333333333333333333333333333";
+        const W4: &str = "0x4444444444444444444444444444444444444444";
+        let db = Database::open_in_memory().unwrap();
+        db.set_account_nonce(W4, 55).unwrap(); // stale, must be cleared
+        let insert = |hash: &str, from: &str, nonce: u64, block_id: i64| {
+            let row: crate::types::Transaction =
+                serde_json::from_value(json!({
+                    "tx_hash": hash, "from_wallet": from,
+                    "to_wallet": W2, "nonce": nonce, "block_id": block_id,
+                })).unwrap();
+            db.upsert_transaction(&row).unwrap();
+        };
+        // W2 local next would be 1; window raises it. W3 is local-only.
+        insert("a".repeat(64).as_str(), W2, 0, 5);
+        insert("b".repeat(64).as_str(), W3, 2, 6);
+        let hist = vec![
+            // W1 window-only (mixed case groups), max nonce 5 here.
+            block_with_txs(8, vec![tx(W1, 4), tx(W1_UP, 5)]),
+            block_with_txs(9, vec![
+                tx(W2, 3),
+                tx("0x1234", 9), // malformed sender: skipped
+                json!({"from_wallet": W4}), // no nonce: skipped
+            ]),
+        ];
+        let tip = block_with_txs(10, vec![tx(W1, 6)]);
+        // Above-height window block must not leak in.
+        let above = block_with_txs(11, vec![tx(W1, 99), tx(W4, 99)]);
+        let window: Vec<&Value> =
+            hist.iter().chain([&tip, &above]).collect();
+        apply_state_snapshot(
+            &db, &minimal_snapshot(10), 10, Some(&tip), None,
+            Some(&window)).unwrap();
+        assert_eq!(db.get_account_nonce(W1).unwrap(), 7,
+                   "window-only sender exact (max nonce 6 + 1)");
+        assert_eq!(db.get_account_nonce(W2).unwrap(), 4,
+                   "window max beats lower local next");
+        assert_eq!(db.get_account_nonce(W3).unwrap(), 3,
+                   "local-only sender preserved by merge");
+        assert_eq!(db.get_account_nonce(W4).unwrap(), 0,
+                   "stale cleared, malformed/above-height txs skipped");
+    }
+
+    #[test]
+    fn apply_malformed_sidecar_errors_without_touching_nonces() {
+        let db = Database::open_in_memory().unwrap();
+        db.set_account_nonce(W1, 7).unwrap();
+        let mut bad: BTreeMap<String, u64> = BTreeMap::new();
+        bad.insert("0x1234".to_string(), 1);
+        assert!(apply_state_snapshot(
+            &db, &minimal_snapshot(10), 10, None, Some(&bad), None).is_err());
+        assert_eq!(db.get_account_nonce(W1).unwrap(), 7);
+    }
+}
 
 #[cfg(test)]
 mod state_root_local3_tests {
