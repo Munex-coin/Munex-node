@@ -4659,6 +4659,8 @@ SVF_PROFILE_SCHEMA_VERSION = 1
 SVF_PROFILE_FAMILY_ID = 1
 SVF_PROFILE_SIZE = 42
 SVF_EPOCH_BLOCKS = 100
+SVF_PRUNE_MATURITY_LAG = 100
+SVF_CERT_FLOOR_MAX_AGE = 300
 
 SVF_PROFILE_DOMAIN = b"MCX-SVF-PROFILE-V1"
 SVF_EPOCH_DOMAIN = b"MCX-SVF-EPOCH-V1"
@@ -48060,6 +48062,11 @@ class MicroCoreNode:
                     continue
                 complete = counts.get(ep, 0) >= SVF_EPOCH_BLOCKS
                 if not complete and ep != current_epoch:
+                    continue
+                # ISSUE9: past uncertified epoch older than max age
+                # no longer pins local retention forever. Local-only:
+                # no block/state/wire change. Current epoch exempt.
+                if ep != current_epoch and (ep + 1) * SVF_EPOCH_BLOCKS - 1 + SVF_CERT_FLOOR_MAX_AGE < height:
                     continue
                 start = ep * SVF_EPOCH_BLOCKS
                 floor = start if floor is None else min(floor, start)
