@@ -4869,6 +4869,23 @@ impl ConsensusEngine {
 
         // Guard against duplicate/out-of-order append
         if self.db.get_block_by_id(block_id)?.is_some() {
+            // ISSUE9 heal: pre-fix Rust imported cert block without
+            // persisting cert; duplicate append backfills it.
+            if let Some(certs) = block.get("svf_epoch_certificates").and_then(Value::as_array) {
+                if let Some(cert) = certs.first() {
+                    if let Some(ep) = cert.get("evidence_epoch").and_then(Value::as_i64) {
+                        if ep >= 0 && self.db.get_svf_certificate(ep).ok().flatten().is_none() {
+                            self.db.upsert_svf_certificate(ep, crate::types::CHAIN_ID as i64, 0,
+                                ep * 100, ep * 100 + 99,
+                                cert.get("anchor_block_hash").and_then(Value::as_str).unwrap_or(""),
+                                cert.get("evidence_root").and_then(Value::as_str).unwrap_or(""),
+                                cert.get("group_pubkey").and_then(Value::as_str).unwrap_or(""),
+                                cert.get("threshold_signature").or_else(|| cert.get("signature")).and_then(Value::as_str).unwrap_or(""),
+                                block_id as i64, block_id as i64 + 1)?;
+                        }
+                    }
+                }
+            }
             return Ok(());
         }
 
@@ -5246,8 +5263,58 @@ impl ConsensusEngine {
                 .unwrap_or(false);
         }
 
+        // ISSUE9 validate cert shape BEFORE insert (no partial append)
+        if let Some(certs) = block.get("svf_epoch_certificates").and_then(Value::as_array) {
+            if certs.len() > 1 { return Err(format!("block {block_id}: svf_epoch_certificates at most one")); }
+            if let Some(cert) = certs.first() {
+                let ep = cert.get("evidence_epoch").and_then(Value::as_i64).ok_or_else(|| format!("block {block_id}: cert missing evidence_epoch"))?;
+                if ep < 0 { return Err(format!("block {block_id}: cert negative epoch")); }
+                if cert.get("committee_epoch").and_then(Value::as_i64).unwrap_or(-1) != 0 { return Err(format!("block {block_id}: cert committee epoch")); }
+            }
+        }
         // Persist block
         self.db.insert_block(block)?;
+
+        // ISSUE9: persist carried SVF certificate AFTER state-root
+        // check (producer root excludes cert at inclusion; next
+        // block root includes svfcert:{epoch}). Without this Rust
+        // forked on inclusion+1. Mirrors node.py import deferral.
+        if let Some(certs) = block
+            .get("svf_epoch_certificates")
+            .and_then(Value::as_array)
+        {
+            if certs.len() > 1 {
+                return Err(format!(
+                    "block {block_id}: svf_epoch_certificates must have at most one entry"
+                ));
+            }
+            if let Some(cert) = certs.first() {
+                let ep = cert
+                    .get("evidence_epoch")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| format!("block {block_id}: cert missing evidence_epoch"))?;
+                if ep >= 0 {
+                    self.db.upsert_svf_certificate(
+                        ep,
+                        crate::types::CHAIN_ID as i64,
+                        0, // py DB parity
+                        ep * crate::svf::SVF_EPOCH_BLOCKS as i64,
+                        ep * crate::svf::SVF_EPOCH_BLOCKS as i64
+                            + crate::svf::SVF_EPOCH_BLOCKS as i64
+                            - 1,
+                        cert.get("anchor_block_hash").and_then(Value::as_str).unwrap_or(""),
+                        cert.get("evidence_root").and_then(Value::as_str).unwrap_or(""),
+                        cert.get("group_pubkey").and_then(Value::as_str).unwrap_or(""),
+                        cert.get("threshold_signature")
+                            .or_else(|| cert.get("signature"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        block_id as i64,
+                        block_id as i64 + 1,
+                    )?;
+                }
+            }
+        }
 
         // Execute transactions (all 8 upstream tx types) & prune mempool on success
         let block_ts_val = block.get("ts").and_then(Value::as_f64).unwrap_or_else(unix_now_f64);
@@ -30005,6 +30072,7 @@ pub const SVF_PROFILE_FAMILY_ID: u8 = 1;
 pub const SVF_PROFILE_SIZE: usize = 42;
 pub const SVF_GUARD_ADDRESS: &str = "0x0000000000000000000000000000000000000800";
 pub const SVF_PRUNE_MATURITY_LAG: u64 = 100;
+pub const SVF_CERT_FLOOR_MAX_AGE: u64 = 300;
 
 pub const SVF_PROFILE_DOMAIN: &[u8] = b"MCX-SVF-PROFILE-V1";
 pub const SVF_EPOCH_DOMAIN: &[u8] = b"MCX-SVF-EPOCH-V1";
@@ -30501,14 +30569,14 @@ pub fn evaluate_profile(
 /// Fail-closed SVF prune floor computed from persistent DB tables (matching `node.py` line 42230).
 pub fn compute_svf_prune_floor(db: &Database, height: u64) -> Option<u64> {
     let current_epoch = height / SVF_EPOCH_BLOCKS;
-    let certs = db.get_all_svf_certificates().ok()?;
+    let certs = match db.get_all_svf_certificates() { Ok(v)=>v, Err(_)=>return Some(0) }; // ISSUE9 fail-closed parity
     let mut cert_epochs: HashSet<u64> = HashSet::new();
     for c in certs {
         if let Some(ep) = c.get("evidence_epoch").and_then(Value::as_u64) {
             cert_epochs.insert(ep);
         }
     }
-    let counts: BTreeMap<u64, u64> = db.get_svf_evidence_counts_by_epoch().ok()?;
+    let counts: BTreeMap<u64, u64> = match db.get_svf_evidence_counts_by_epoch() { Ok(v)=>v, Err(_)=>return Some(0) };
     if height >= SVF_EPOCH_BLOCKS && counts.is_empty() {
         return Some(0);
     }
@@ -30521,6 +30589,12 @@ pub fn compute_svf_prune_floor(db: &Database, height: u64) -> Option<u64> {
         }
         let complete = counts.get(&ep).copied().unwrap_or(0) >= SVF_EPOCH_BLOCKS;
         if !complete && ep != current_epoch {
+            continue;
+        }
+        // ISSUE9: expired past uncertified epoch cannot pin floor.
+        if ep != current_epoch
+            && (ep + 1) * SVF_EPOCH_BLOCKS - 1 + SVF_CERT_FLOOR_MAX_AGE < height
+        {
             continue;
         }
         let start = ep * SVF_EPOCH_BLOCKS;
@@ -38595,6 +38669,28 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         consensus.last_hash()
     );
     info!("[Startup] build={} build_marker={} build_commit={} build_age_seconds={:?} version={}", crate::types::BUILD_MARKER, crate::types::BUILD_MARKER, crate::types::BUILD_COMMIT, crate::types::build_age_seconds(), VERSION);
+    // ISSUE9 Rust prune loop (was absent: DB unbounded regardless floor)
+    {
+        let prune_db = Arc::clone(&db);
+        let prune_cons = Arc::clone(&consensus);
+        let prune_blocks_cfg = config.consensus.prune_blocks;
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                let height = prune_cons.height();
+                if height > prune_blocks_cfg {
+                    let mut prune_height = height - prune_blocks_cfg;
+                    if let Some(floor) = crate::svf::compute_svf_prune_floor(&prune_db, height) {
+                        if floor < prune_height { prune_height = floor; }
+                    }
+                    if prune_height > 0 {
+                        let _ = prune_db.exec_sql("DELETE FROM blocks WHERE id < ?1", &[crate::pg::SqlVal::from(prune_height as i64)]);
+                        let _ = prune_db.exec_sql("DELETE FROM transactions WHERE block_id < ?1", &[crate::pg::SqlVal::from(prune_height as i64)]);
+                    }
+                }
+            }
+        });
+    }
     // STUCK13540: stale-build detector (log/status only, see types).
     if std::env::var("MUNEX_NO_UPDATE_CHECK").ok().as_deref() != Some("1") {
         tokio::spawn(async {
