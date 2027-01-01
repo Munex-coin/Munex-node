@@ -13238,6 +13238,173 @@ _MUT_FROZEN_CACHE = OrderedDict()
 _MUT_FROZEN_CACHE_MAX = 512
 _MUT_FROZEN_LOCK = threading.Lock()
 
+# P2P-WEDGE-1 (2027-01-02, log height 16627 prep 120s / invalid
+# 16609 re-verified 43x / state_root-mismatch append retried):
+# bounded verdict caches for repeat verify work. Pure memoisation
+# only -- no consensus, wire, or marker change. Every key carries
+# the EXACT entry digest plus the context the verdict actually
+# depends on (block id + hash/phash, local tip height+hash, flags,
+# same-block provenance subset, branch entropy hash), so a healed
+# or divergent local state (tip moved / snapshot / reorg) misses
+# and re-evaluates. Watchdog/heal must NOT clear these: heal runs
+# precisely while the tip is stuck, which is when reprep rounds
+# repeat the same verdicts; clearing would re-pay the full
+# valid_catch/att_r71 cost every heal cycle. Eviction is LRU and
+# bounded; a miss always runs the original check unchanged.
+# Negative verdicts expire: provenance can arrive (DB backfill,
+# gossip) without the tip moving, and a forever-cached False
+# would then wedge a block the original code would accept.
+# 120 s still collapses the live redelivery storm (invalid
+# 16609 re-verified every ~1-15 s, 43x) to at most one
+# re-evaluation per TTL window, and any tip/state change
+# misses immediately via the key. Positive/pure verdicts
+# (exact entry + context, maze roots) do not expire.
+_VERDICT_NEGATIVE_TTL_SEC = 120.0
+
+
+class _BoundedVerdictCache:
+    def __init__(self, max_entries=8192):
+        self.max_entries = int(max_entries)
+        self._d = OrderedDict()  # key -> (value, expires_monotonic|None)
+        self._lock = threading.Lock()
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, key, default=None):
+        with self._lock:
+            ent = self._d.get(key)
+            if ent is not None:
+                value, expires = ent
+                if expires is None or time.monotonic() < expires:
+                    self._d.move_to_end(key)
+                    self.hits += 1
+                    return value
+                del self._d[key]
+            self.misses += 1
+            return default
+
+    def put(self, key, value, ttl=None):
+        with self._lock:
+            expires = (time.monotonic() + float(ttl)) if ttl else None
+            self._d[key] = (value, expires)
+            self._d.move_to_end(key)
+            while len(self._d) > self.max_entries:
+                self._d.popitem(last=False)
+
+    def __len__(self):
+        with self._lock:
+            return len(self._d)
+
+    def __contains__(self, key):
+        with self._lock:
+            return key in self._d
+
+
+def _verdict_digest(obj):
+    """Canonical-JSON sha256 of an exact entry/context, or None
+    when it is not JSON-serialisable (caller then skips caching
+    and runs the original check)."""
+    try:
+        raw = json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=True, allow_nan=False)
+    except Exception:
+        return None
+    return hashlib.sha256(raw.encode("ascii")).hexdigest()
+
+
+def _get_verdict_cache(owner, attr, max_entries):
+    cache = getattr(owner, attr, None)
+    if cache is None:
+        cache = _BoundedVerdictCache(max_entries)
+        try:
+            setattr(owner, attr, cache)
+        except Exception:
+            pass
+    return cache
+
+
+def _provenance_subset_digest(block, parent_mazeroot):
+    """Digest of the same-block entries _proven_parent_params can
+    consult for this parent root (mazeroot == parent_mazeroot, in
+    block order). Other pending/block entries cannot change a
+    catch or parent-root verdict, so reprep churn elsewhere does
+    not bust the cache; a relevant entry arriving/leaving does."""
+    root = str(parent_mazeroot or "").lower()
+    if not root or not isinstance(block, dict):
+        return ""
+    subset = []
+    for src in ("maze_updates", "attestation_proof"):
+        for entry in (block.get(src) or []):
+            if isinstance(entry, dict) and \
+                    str(entry.get("mazeroot") or "").lower() == root:
+                subset.append((src, entry))
+    return _verdict_digest(subset) or ""
+
+
+def _catch_verdict_key(entry, block, allow_absent_mut, branch,
+                       local_height, local_tip_hash):
+    """Exact-entry + context key for _bias_catch_entry_ok, or
+    None to skip caching. Context: block id, block hash (sealed)
+    or phash (producer probe has neither; local tip is its
+    parent), allow_absent flag, branch hash at the entry's
+    mut_entropy_height (the only branch input _mut_check reads),
+    local tip (height, hash) covering the DB proven-walk and the
+    local entropy-hash lookup, and the same-block provenance
+    subset for the parent root."""
+    digest = _verdict_digest(entry)
+    if digest is None or not isinstance(entry, dict):
+        return None
+    block = block if isinstance(block, dict) else {}
+    branch_entropy = None
+    if isinstance(branch, dict) and isinstance(branch.get("blocks"), dict):
+        try:
+            ent_h = int(entry.get("mut_entropy_height"))
+        except Exception:
+            ent_h = None
+        if ent_h is not None and ent_h in branch["blocks"]:
+            branch_entropy = str(
+                (branch["blocks"][ent_h] or {}).get("hash") or "")
+    return ("bias_catch", digest, int(block.get("id", 0) or 0),
+            str(block.get("hash") or ""), str(block.get("phash") or ""),
+            bool(allow_absent_mut), branch_entropy,
+            int(local_height or 0), str(local_tip_hash or ""),
+            _provenance_subset_digest(block, entry.get("parent_mazeroot")))
+
+
+def _parent_root_verdict_key(maze_id, miner_id, parent_seed, parent_size,
+                             parent_density, parent_turbulence,
+                             parent_mazeroot, block,
+                             local_height, local_tip_hash):
+    block = block if isinstance(block, dict) else {}
+    return ("parent_root", str(maze_id or ""), str(miner_id or ""),
+            str(parent_seed or ""), parent_size, parent_density,
+            parent_turbulence, str(parent_mazeroot or ""),
+            int(block.get("id", 0) or 0), str(block.get("hash") or ""),
+            str(block.get("phash") or ""), int(local_height or 0),
+            str(local_tip_hash or ""),
+            _provenance_subset_digest(block, parent_mazeroot))
+
+
+def _import_negative_key(block, local_height, local_tip_hash, total_minted):
+    """Negative-import key: the exact block identity plus the
+    local state context it was rejected against. Any tip move,
+    snapshot heal, reorg, or mint change produces a different
+    key, so the same block is re-evaluated against healed state.
+    Returns None for a block without a usable identity (never
+    cached, always fully checked)."""
+    if not isinstance(block, dict):
+        return None
+    try:
+        bid = int(block.get("id"))
+    except Exception:
+        return None
+    bhash = str(block.get("hash") or "")
+    if not bhash:
+        return None
+    return ("import_reject", bid, bhash, str(block.get("phash") or ""),
+            int(local_height or 0), str(local_tip_hash or ""),
+            int(total_minted or 0))
+
 def _mut_hex32(value):
     """Normalize a 32-byte hex string (optional 0x) or return None."""
     try:
@@ -29160,7 +29327,7 @@ class PoSWConsensus:
                 self._move_executor, _mut_frozen_maze, *args)
         return _mut_frozen_maze(*args)
 
-    async def _mut_check_catch_record(self, rec, block_id=None, branch=None, strict_absent=False, allow_absent=False) -> bool:
+    async def _mut_check_catch_record(self, rec, block_id=None, branch=None, strict_absent=False, allow_absent=False, _cacheable_out=None) -> bool:
         """Follower check of a catch record's mut_* attestation:
         entropy hash must match the local/branch chain at
         mut_entropy_height when that block is known, and
@@ -29235,6 +29402,11 @@ class PoSWConsensus:
             return (not frozen[int(parent_pos[2])][int(parent_pos[1])][int(parent_pos[0])]) and \
                    (not frozen[int(parent_goal[2])][int(parent_goal[1])][int(parent_goal[0])])
         except Exception:
+            # P2P-WEDGE-1: exception-False (DB/pool failure) is
+            # not a deterministic verdict; tell the verdict
+            # cache not to store it.
+            if _cacheable_out is not None:
+                _cacheable_out.append(False)
             return False
 
     async def process_move(self, miner_id: str, maze_id: str, direction: str, signature: str, move_nonce: int = None, mut_epoch=None, mut_entropy_height=None) -> Tuple[bool, str, dict]:
@@ -30177,7 +30349,15 @@ class PoSWConsensus:
         grace/defer loop with no recorded failure: after
         BLOCK_TIME+2*SLOT with no seal, arm heal (cancel obsolete
         generation + prune superseded pending). Never seals,
-        never cancels produce_block (double-seal / credit leak)."""
+        never cancels produce_block (double-seal / credit leak).
+        P2P-WEDGE-1: heal deliberately does NOT clear the pure
+        verdict caches (_bias_catch_verdict_cache,
+        _parent_root_verdict_cache, _maze_root_cache,
+        _import_negative_cache) -- their keys carry the stuck
+        tip/block context, so they stay exact while healing and
+        miss on their own once the tip moves; clearing them here
+        (as the Rust WATCHDOG-HEAL did) re-pays full prep/verify
+        every heal cycle at the wedged height."""
         while not self.node._shutdown_flag:
             await asyncio.sleep(10)
             try:
@@ -33338,29 +33518,26 @@ class PoSWConsensus:
             try:
                 _bias_allow_absent = (
                     _block_marker(latest) not in MUTATION_ERA_MARKERS)
-                _bias_cache = getattr(self, "_bias_catch_ok_cache", None)
-                if _bias_cache is None:
-                    _bias_cache = self._bias_catch_ok_cache = set()
-                if len(_bias_cache) > 8192:
-                    _bias_cache.clear()
+                # P2P-WEDGE-1: verdict caching lives inside
+                # _bias_catch_entry_ok (exact entry + context,
+                # positive AND negative, bounded LRU). The old
+                # producer set cached positives only, keyed by
+                # (maze, new_size, nonce, seed, parent_seed,
+                # mut_epoch) -- it omitted parent_size/pos/goal/
+                # dir, densities, both roots, miner and flags,
+                # so a different entry could inherit a pass, and
+                # invalid entries re-queued by gossip were fully
+                # re-validated every reprep round.
                 _bias_bad_ids = set()
                 _bias_probe = {"id": int(block_id),
                                "maze_updates": list(_r70_pend_snap)}
                 for _bu in list(_r70_pend_snap):
                     if not isinstance(_bu, dict) or _bu.get("caught_at_nonce") is None:
                         continue
-                    _bk = (str(_bu.get("maze_id") or "").lower(),
-                           _valid_maze_size(_bu.get("new_size")),
-                           _bu.get("caught_at_nonce"),
-                           str(_bu.get("seed") or ""),
-                           str(_bu.get("parent_seed") or ""),
-                           _bu.get("mut_epoch"))
-                    if _bk in _bias_cache:
-                        continue
                     if await self.node._bias_catch_entry_ok(
                             _bias_probe, _bu,
                             allow_absent_mut=_bias_allow_absent):
-                        _bias_cache.add(_bk)
+                        pass
                     else:
                         _bias_bad_ids.add(id(_bu))
                         _lo = getattr(self, "_immediate_log_once", None)
@@ -41425,7 +41602,8 @@ class MicroCoreNode:
         return (_seed, _dens, _turb)
 
     async def _proven_parent_params(self, maze_id, miner_id, parent_mazeroot,
-                                    parent_size, upto_id, block=None):
+                                    parent_size, upto_id, block=None,
+                                    _cacheable_out=None):
         """PARENT-ROOT-1: exact parent-maze generation params from
         sealed provenance (proven walk).
 
@@ -41488,6 +41666,10 @@ class MicroCoreNode:
                         "AND proof LIKE $3 ORDER BY id DESC LIMIT 25",
                         _upto, max(0, _upto - 2000), f"%{_root}%")
             except Exception:
+                # P2P-WEDGE-1: DB failure != no provenance; the
+                # resulting False verdict must not be cached.
+                if _cacheable_out is not None:
+                    _cacheable_out.append(False)
                 _rows = []
             for _r in (_rows or []):
                 try:
@@ -41516,7 +41698,69 @@ class MicroCoreNode:
             _cache[_ckey] = _found
         return _found
 
+    async def _maze_root_cached(self, seed, size, density, turbulence):
+        """P2P-WEDGE-1: maze root is a pure function of the exact
+        (seed, size, density, turbulence) generation key -- the
+        same key _ensure_maze_cached already memoises mazes by --
+        yet every verify/prep round re-ran the size^3 flat-bytes
+        keccak in the executor for entries it had just checked
+        (bias loop, last-update loop, attestation_proof loop all
+        recompute the same roots within one block, and again on
+        every reprep/redelivery). Bounded LRU; a miss runs the
+        original ensure+root path and propagates its errors."""
+        _key = ("maze_root", seed, size, density, turbulence)
+        _cache = None
+        try:
+            hash(_key)
+            _cache = _get_verdict_cache(self, "_maze_root_cache", 8192)
+            _hit = _cache.get(_key)
+            if _hit is not None:
+                return _hit
+        except Exception:
+            _cache = None
+        _maze = await self.consensus._ensure_maze_cached(
+            seed, size, density, turbulence, wait_pool=True)
+        _root = await asyncio.get_running_loop().run_in_executor(
+            self.consensus._move_executor,
+            self.consensus._calculate_maze_root, _maze)
+        if _cache is not None:
+            _cache.put(_key, _root)
+        return _root
+
     async def _parent_maze_root_ok(self, block, maze_id, miner_id,
+                                   parent_seed, parent_size, parent_density,
+                                   parent_turbulence, parent_mazeroot,
+                                   _cacheable_out=None):
+        """P2P-WEDGE-1 verdict-cached wrapper (exact params +
+        block/tip/provenance context, see
+        _parent_root_verdict_key). The uncached check below can
+        flip False->True when sealed provenance arrives and
+        True->False across a reorg, so the local tip is in the
+        key; at a stuck tip (the wedge) repeats are exact hits
+        instead of a fresh generation + 2000-block LIKE walk
+        (_proven_parent_params caches positives only). Errors
+        propagate uncached, exactly as before."""
+        if not parent_mazeroot:
+            return True
+        _key = _parent_root_verdict_key(
+            maze_id, miner_id, parent_seed, parent_size, parent_density,
+            parent_turbulence, parent_mazeroot, block,
+            getattr(self, "height", 0), getattr(self, "last_hash", ""))
+        _cache = _get_verdict_cache(self, "_parent_root_verdict_cache", 8192)
+        _hit = _cache.get(_key)
+        if _hit is not None:
+            return bool(_hit)
+        _ok, _cacheable = await self._parent_maze_root_ok_uncached(
+            block, maze_id, miner_id, parent_seed, parent_size,
+            parent_density, parent_turbulence, parent_mazeroot)
+        if _cacheable:
+            _cache.put(_key, bool(_ok),
+                       ttl=None if _ok else _VERDICT_NEGATIVE_TTL_SEC)
+        elif _cacheable_out is not None:
+            _cacheable_out.append(False)
+        return bool(_ok)
+
+    async def _parent_maze_root_ok_uncached(self, block, maze_id, miner_id,
                                    parent_seed, parent_size, parent_density,
                                    parent_turbulence, parent_mazeroot):
         """True iff the parent maze regenerates to parent_mazeroot
@@ -41525,31 +41769,24 @@ class MicroCoreNode:
         Empty root keeps the pre-existing behaviour (no root claim
         to check). Generation errors propagate to the caller."""
         if not parent_mazeroot:
-            return True
-        _loop = asyncio.get_running_loop()
-        _pmaze = await self.consensus._ensure_maze_cached(
-            parent_seed, parent_size, parent_density, parent_turbulence,
-            wait_pool=True)
-        _actual = await _loop.run_in_executor(
-            self.consensus._move_executor,
-            self.consensus._calculate_maze_root, _pmaze)
+            return (True, True)
+        _actual = await self._maze_root_cached(
+            parent_seed, parent_size, parent_density, parent_turbulence)
         if _actual == parent_mazeroot:
-            return True
+            return (True, True)
+        _prov_cacheable = []
         _proven = await self._proven_parent_params(
             maze_id, miner_id, parent_mazeroot, parent_size,
             int(block.get("id", 0)) if isinstance(block, dict) else 0,
-            block=block)
+            block=block, _cacheable_out=_prov_cacheable)
         if _proven is None:
-            return False
+            return (False, not _prov_cacheable)
         _pseed, _pdens, _pturb, _src_id = _proven
         if (_pseed, _pdens, _pturb) == (parent_seed, parent_density,
                                         parent_turbulence):
-            return False
-        _pmaze2 = await self.consensus._ensure_maze_cached(
-            _pseed, parent_size, _pdens, _pturb, wait_pool=True)
-        _actual2 = await _loop.run_in_executor(
-            self.consensus._move_executor,
-            self.consensus._calculate_maze_root, _pmaze2)
+            return (False, True)
+        _actual2 = await self._maze_root_cached(
+            _pseed, parent_size, _pdens, _pturb)
         if _actual2 == parent_mazeroot:
             logger.info(
                 f"[Verify] Block {block.get('id') if isinstance(block, dict) else '?'} "
@@ -41557,8 +41794,8 @@ class MicroCoreNode:
                 f"(block {_src_id}, size {parent_size}, density {_pdens}) "
                 f"for {str(miner_id)[:16]} -- claimed parent seed/density "
                 f"were stale producer fields, root exact")
-            return True
-        return False
+            return (True, True)
+        return (False, True)
 
     async def _same_block_proven_prior(self, block, miner_id, maze_key,
                                        needed_size, chain_sizes=None,
@@ -41601,12 +41838,9 @@ class MicroCoreNode:
                     or _sz != _psz + 1 or _psz != _base_sz or _sz > _base_sz + 1:
                 continue
             try:
-                _maze = await self.consensus._ensure_maze_cached(
+                _root = await self._maze_root_cached(
                     _u.get("seed", ""), _sz, _u.get("new_density", 0),
-                    _u.get("turbulenceppm", 0), wait_pool=True)
-                _root = await asyncio.get_running_loop().run_in_executor(
-                    self.consensus._move_executor,
-                    self.consensus._calculate_maze_root, _maze)
+                    _u.get("turbulenceppm", 0))
                 if _u.get("mazeroot") and _root != _u.get("mazeroot"):
                     continue
                 if await self._parent_maze_root_ok(
@@ -43087,6 +43321,30 @@ class MicroCoreNode:
 
     async def _bias_catch_entry_ok(self, block, update, branch=None,
                                    allow_absent_mut=False) -> bool:
+        # P2P-WEDGE-1: exact-entry+context verdict cache (see
+        # _catch_verdict_key). Only deterministic verdicts are
+        # stored: the uncached body reports cacheable=False when
+        # it failed via an exception (e.g. maze-pool timeout), so
+        # a transient failure never poisons later rounds.
+        _key = _catch_verdict_key(
+            update, block, allow_absent_mut, branch,
+            getattr(self, "height", 0), getattr(self, "last_hash", ""))
+        _cache = None
+        if _key is not None:
+            _cache = _get_verdict_cache(self, "_bias_catch_verdict_cache", 8192)
+            _hit = _cache.get(_key)
+            if _hit is not None:
+                return bool(_hit)
+        _ok, _cacheable = await self._bias_catch_entry_ok_uncached(
+            block, update, branch=branch,
+            allow_absent_mut=allow_absent_mut)
+        if _cache is not None and _cacheable:
+            _cache.put(_key, bool(_ok),
+                       ttl=None if _ok else _VERDICT_NEGATIVE_TTL_SEC)
+        return bool(_ok)
+
+    async def _bias_catch_entry_ok_uncached(self, block, update, branch=None,
+                                   allow_absent_mut=False):
         """BIAS-CATCHUP: full validation of ONE catch entry (new
         maze root, parent root, +1 jump, goal step, mutation),
         mirroring the last-per-miner maze_updates loop minus its
@@ -43100,52 +43358,56 @@ class MicroCoreNode:
         block followers reject."""
         try:
             if not isinstance(update, dict):
-                return False
+                return (False, True)
             _mid = str(update.get("maze_id") or "")
             _miner = str(update.get("miner_id") or "")
             _seed = str(update.get("seed") or "")
             _root = str(update.get("mazeroot") or "")
             if not _mid or not _miner or not _seed or not _root:
-                return False
+                return (False, True)
             if update.get("caught_at_nonce") is None:
-                return False
+                return (False, True)
             _sz = _valid_maze_size(update.get("new_size"))
             _psz = _valid_maze_size(update.get("parent_size"))
             if _sz is None or _psz is None or _sz != _psz + 1:
-                return False
+                return (False, True)
             _pseed = str(update.get("parent_seed") or "")
             _pdir = str(update.get("caught_by_direction") or "")
             _ppos = update.get("parent_pos") or []
             _pgoal = update.get("parent_goal") or []
             if not _pseed or _pdir not in self.consensus.DIRS \
                     or len(_ppos) != 3 or len(_pgoal) != 3:
-                return False
-            _maze = await self.consensus._ensure_maze_cached(
+                return (False, True)
+            _actual_root = await self._maze_root_cached(
                 _seed, _sz, update.get("new_density", 0),
-                update.get("turbulenceppm", 0), wait_pool=True)
-            _actual_root = await asyncio.get_running_loop().run_in_executor(
-                self.consensus._move_executor,
-                self.consensus._calculate_maze_root, _maze)
+                update.get("turbulenceppm", 0))
             if _actual_root != _root:
-                return False
+                return (False, True)
+            _par_cacheable = []
             if not await self._parent_maze_root_ok(
                     block, _mid, _miner, _pseed, _psz,
                     update.get("parent_density", 0),
                     update.get("parent_turbulence", 0),
-                    update.get("parent_mazeroot", "")):
-                return False
+                    update.get("parent_mazeroot", ""),
+                    _cacheable_out=_par_cacheable):
+                return (False, not _par_cacheable)
             _px, _py, _pz = (int(v) for v in _ppos)
             if not (0 <= _px < _psz and 0 <= _py < _psz and 0 <= _pz < _psz):
-                return False
+                return (False, True)
             _dx, _dy, _dz = self.consensus.DIRS[_pdir]
             if (_px + _dx, _py + _dy, _pz + _dz) != tuple(int(v) for v in _pgoal):
-                return False
-            return await self.consensus._mut_check_catch_record(
+                return (False, True)
+            _mut_cacheable = []
+            _mut_ok = await self.consensus._mut_check_catch_record(
                 update, block_id=int((block or {}).get("id", 0) or 0),
                 branch=branch, strict_absent=True,
-                allow_absent=allow_absent_mut)
+                allow_absent=allow_absent_mut,
+                _cacheable_out=_mut_cacheable)
+            return (bool(_mut_ok), not _mut_cacheable)
         except Exception:
-            return False
+            # Transient/unknown failure (pool timeout, DB error):
+            # verdict stands for this call, never cached.
+            return (False, False)
 
     async def verify_block_proof(self, block: dict, _att_base: dict = None, _maze_base: dict = None, _branch=None, _proven_base: dict = None, _snap_att: dict = None, _allow_equivocation: bool = False) -> bool:
         """Verify PoSW block proof – replay maze_updates, verify lottery, validate signature,
@@ -43615,13 +43877,10 @@ class MicroCoreNode:
             new_size = _new_size
             if seed and new_size > 0:
                 try:
-                    # R37 (F3): pool single-flight (see _ensure_maze_cached)
-                    # - verify no longer generates in-process first.
-                    test_maze = await self.consensus._ensure_maze_cached(
-                        seed, new_size, new_density, new_turbulence, wait_pool=True)
-                    # R62: maze-root keccak off the event loop (see Edit 8 header).
-                    expected_root = await asyncio.get_running_loop().run_in_executor(
-                        self.consensus._move_executor, self.consensus._calculate_maze_root, test_maze)
+                    # P2P-WEDGE-1: pure root cache (miss = original
+                    # R37 ensure + R62 executor keccak, unchanged).
+                    expected_root = await self._maze_root_cached(
+                        seed, new_size, new_density, new_turbulence)
                     claimed_root = update.get("mazeroot", "")
                     if claimed_root and expected_root != claimed_root:
                         logger.warning(f"[Verify] Block {block['id']} maze root mismatch for {mid[:16]}")
@@ -43802,12 +44061,9 @@ class MicroCoreNode:
             _pturb = _pe.get("turbulenceppm", 0)
             if _pseed and _psz > 0:
                 try:
-                    # R37 (F3): pool single-flight (see _ensure_maze_cached).
-                    _ptest = await self.consensus._ensure_maze_cached(
-                        _pseed, _psz, _pdens, _pturb, wait_pool=True)
-                    # R62: maze-root keccak off the event loop (see Edit 8 header).
-                    _pexp = await asyncio.get_running_loop().run_in_executor(
-                        self.consensus._move_executor, self.consensus._calculate_maze_root, _ptest)
+                    # P2P-WEDGE-1: pure root cache, as above.
+                    _pexp = await self._maze_root_cached(
+                        _pseed, _psz, _pdens, _pturb)
                     _pclaim = _pe.get("mazeroot", "")
                     if _pclaim and _pexp != _pclaim:
                         logger.warning(f"[Verify] Block {block['id']} attestation_proof maze root mismatch — rejected")
@@ -44696,6 +44952,46 @@ class MicroCoreNode:
                 logger.warning(f"[R35] waiting >2s on _import_lock for {what} (holder={self._import_lock_holder})")
             await asyncio.sleep(0.1)
 
+    def _import_negative_key_now(self, block):
+        return _import_negative_key(
+            block, getattr(self, "height", 0),
+            getattr(self, "last_hash", ""),
+            getattr(self, "total_minted", 0))
+
+    def _import_negative_hit(self, block) -> bool:
+        """P2P-WEDGE-1: True when this exact block (id, hash,
+        phash) was already deterministically rejected against
+        this exact local state (tip height+hash, total_minted).
+        Live wedge: invalid 16609 was fully re-verified 43x and
+        state_root-mismatch appends retried per redelivery, each
+        time re-paying prewarm + verify + append under/around
+        the import lock. A hit still records _last_import_reject
+        so the sync loop's snapshot rescue fires exactly as it
+        did on the original rejection. Any healed/divergent
+        local state changes the key and re-evaluates."""
+        _key = self._import_negative_key_now(block)
+        if _key is None:
+            return False
+        _cache = _get_verdict_cache(self, "_import_negative_cache", 1024)
+        _reason = _cache.get(_key)
+        if _reason is None:
+            return False
+        self._last_import_reject = (
+            int(block.get("id", self.height)), str(_reason), time.time())
+        return True
+
+    def _import_negative_record(self, block, reason) -> None:
+        """Record a deterministic clean-append rejection (verify
+        False, or AuxStateError from _append_block such as the
+        state_root mismatch). Transient failures (DB/unique
+        races, timeouts, non-Aux exceptions) are never recorded
+        by callers, so they keep their original retry path."""
+        _key = self._import_negative_key_now(block)
+        if _key is None:
+            return
+        _get_verdict_cache(self, "_import_negative_cache", 1024).put(
+            _key, str(reason)[:120], ttl=_VERDICT_NEGATIVE_TTL_SEC)
+
     async def import_blocks(self, blocks_data: List[Dict]):
         # R66: a fresh joiner learns genesis.json during discovery, after
         # _load_state already ran with no file, so the genesis alloc was
@@ -44724,6 +45020,27 @@ class MicroCoreNode:
             if blocks_data and not _fresh:
                 return None
             blocks_data = _fresh
+        except Exception:
+            pass
+        # P2P-WEDGE-1: drop blocks already deterministically
+        # rejected against this exact local state BEFORE the
+        # prewarm/lock, so a peer redelivering the invalid tip
+        # block every sync cycle costs a dict lookup, not a
+        # maze prewarm + full verify + append retry.
+        try:
+            _kept = []
+            for _b in (blocks_data or []):
+                if self._import_negative_hit(_b):
+                    logger.warning(
+                        f"[IMPORT] Block {_b.get('id')} already rejected "
+                        f"against tip {self.height} "
+                        f"({str(getattr(self, 'last_hash', ''))[:16]}); "
+                        f"skipping re-verify (negative cache)")
+                    continue
+                _kept.append(_b)
+            if blocks_data and not _kept:
+                return None
+            blocks_data = _kept
         except Exception:
             pass
         try:
@@ -44912,6 +45229,7 @@ class MicroCoreNode:
                 logger.info(f"[IMPORT] verify block {b['id']} took {time.time() - _iv0:.1f}s")
                 if not _iv_ok:
                     self._last_import_reject = (int(b['id']), "verify", time.time())
+                    self._import_negative_record(b, "verify")
                     logger.warning(f"[IMPORT] Block {b['id']} failed verification")
                     if not self._proof_field_hint_shown:
                         self._proof_field_hint_shown = True
@@ -44937,6 +45255,15 @@ class MicroCoreNode:
                         # snapshot-rescues instead of re-importing the
                         # same rejected block every cycle for minutes.
                         self._last_import_reject = (int(b['id']), str(_ie)[:120], time.time())
+                        # P2P-WEDGE-1: AuxStateError (state_root /
+                        # maze_state / reward mismatch) is
+                        # deterministic for this block against this
+                        # local state; negative-cache it so the
+                        # next redelivery does not re-run verify +
+                        # full append. Other exceptions may be
+                        # transient and keep retrying as before.
+                        if isinstance(_ie, AuxStateError):
+                            self._import_negative_record(b, str(_ie)[:120])
                         logger.warning(f"[IMPORT] Block {b['id']} append rejected: {_ie}")
                         break
                     _ex = await self.block_repo.get_by_id(b["id"])
@@ -45024,6 +45351,18 @@ class MicroCoreNode:
                 return "disconnected"
         except Exception:
             pass
+        # P2P-WEDGE-1: exact block already deterministically
+        # rejected against this exact local state -- reject from
+        # the negative cache before prewarm/import lock.
+        try:
+            if self._import_negative_hit(block_data):
+                logger.warning(
+                    f"[Block] Block {block_data.get('id')} already rejected "
+                    f"against tip {self.height}; skipping re-verify "
+                    f"(negative cache)")
+                return "rejected"
+        except Exception:
+            pass
         try:
             if isinstance(block_data, dict):
                 _r49_keys = self.consensus._maze_keys_for_block(block_data)
@@ -45072,6 +45411,7 @@ class MicroCoreNode:
                 # a tip block arriving only via MSG_NEW_BLOCK never
                 # triggers the sync loop's snapshot rescue.
                 self._last_import_reject = (int(block_data.get('id', self.height)), "verify", time.time())
+                self._import_negative_record(block_data, "verify")
                 logger.warning(f"[Block] Rejected block {block_data.get('id')} – invalid proof")
                 return "rejected"
         else:
@@ -45107,6 +45447,16 @@ class MicroCoreNode:
                     or "duplicate" in _msg
                 )
                 if not _unique:
+                    # P2P-WEDGE-1: deterministic append rejection
+                    # (AuxStateError, e.g. state_root mismatch)
+                    # negative-cached before propagating, so the
+                    # next redelivery short-circuits in
+                    # receive_block instead of re-verifying.
+                    if isinstance(_ie, AuxStateError):
+                        self._last_import_reject = (
+                            int(bid), str(_ie)[:120], time.time())
+                        self._import_negative_record(
+                            block_data, str(_ie)[:120])
                     raise
                 _ex = await self.block_repo.get_by_id(bid)
                 if _ex and _ex.get("hash") == block_data.get("hash"):
