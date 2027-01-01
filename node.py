@@ -7560,6 +7560,145 @@ async def _reconcile_svf_epoch_from_blocks(db, node, epoch_id: int) -> bool:
     return True
 
 
+# ISSUE11 Phase 1: account_nonces is bookkeeping only (NOT in the
+# state-root snapshot, no consensus/root/marker change). It travels
+# as an optional sidecar on the snapshot response so a snapshot
+# joiner does not restart every sender at nonce 0 (fresh) or keep a
+# stale higher next-nonce from a previous chain/fork. Old peers
+# neither send nor require it: absent sidecar -> local lower-bound
+# reconstruction in _load_state_snapshot.
+_ISSUE11_NONCE_MAP_MAX_ENTRIES = 200_000
+_ISSUE11_NONCE_NEXT_MAX = 10_000_000
+
+
+def _issue11_clean_nonce_map(raw):
+    """Validate a sidecar nonce map -> {wallet_lower: next} or None.
+
+    Strict: any malformed entry (bad wallet, non-int/bool next,
+    next outside 1..10_000_000, >200k entries, non-dict) rejects
+    the whole map. Case-variant duplicate wallets merge by max
+    (same account; the furthest next-nonce is the true one).
+    An empty dict is valid (no sender has confirmed a tx yet)."""
+    if not isinstance(raw, dict) or len(raw) > _ISSUE11_NONCE_MAP_MAX_ENTRIES:
+        return None
+    out = {}
+    for wallet, next_nonce in raw.items():
+        if not isinstance(wallet, str):
+            return None
+        w = wallet.lower()
+        if (len(w) != 42 or not w.startswith("0x")
+                or any(c not in "0123456789abcdef" for c in w[2:])):
+            return None
+        if isinstance(next_nonce, bool) or not isinstance(next_nonce, int):
+            return None
+        if not 0 < next_nonce <= _ISSUE11_NONCE_NEXT_MAX:
+            return None
+        if next_nonce > out.get(w, 0):
+            out[w] = next_nonce
+    return out
+
+
+def _issue11_reconstruct_nonce_map(rows, height):
+    """Lower-bound next-nonce map from local transaction rows.
+
+    Rows are dict-like (from_wallet, max_nonce|nonce[, block_id])
+    or tuples (wallet, max_nonce[, block_id]); the nonce value is
+    a confirmed tx nonce (SQL MAX(nonce) per sender, or a single
+    tx nonce -- both reduce by max, next = max + 1). Rows with a
+    block_id outside [0, height] and malformed rows are skipped.
+    Pruned/window-only tables under-report: this is a floor, never
+    proof a sender is really at the reconstructed value."""
+    out = {}
+    for row in rows or []:
+        try:
+            if isinstance(row, dict) or hasattr(row, "get"):
+                wallet = row.get("from_wallet")
+                max_nonce = row.get("max_nonce", row.get("nonce"))
+                block_id = row.get("block_id")
+            else:
+                wallet, max_nonce = row[0], row[1]
+                block_id = row[2] if len(row) > 2 else None
+        except Exception:
+            continue
+        if block_id is not None:
+            if isinstance(block_id, bool) or not isinstance(block_id, int):
+                continue
+            if block_id < 0 or block_id > height:
+                continue
+        if not isinstance(wallet, str):
+            continue
+        w = wallet.lower()
+        if (len(w) != 42 or not w.startswith("0x")
+                or any(c not in "0123456789abcdef" for c in w[2:])):
+            continue
+        if isinstance(max_nonce, bool) or not isinstance(max_nonce, int):
+            continue
+        if max_nonce < 0 or max_nonce + 1 > _ISSUE11_NONCE_NEXT_MAX:
+            continue
+        if max_nonce + 1 > out.get(w, 0):
+            out[w] = max_nonce + 1
+    return out
+
+
+def _issue11_nonce_map_from_blocks(blocks, height):
+    """Next-nonce map from verified window blocks (hist + tip).
+
+    Exact for every sender appearing in the window (it ends at
+    the snapshot tip, so their max window nonce is their last).
+    Blocks outside [0, height] and malformed blocks/txs are
+    skipped -- this feeds the absent-sidecar lower-bound
+    reconstruction, which must never fail the load."""
+    rows = []
+    for block in blocks or []:
+        if not isinstance(block, dict):
+            continue
+        block_id = block.get("id")
+        txs = block.get("transactions") or []
+        if not isinstance(txs, list):
+            continue
+        for tx in txs:
+            if isinstance(tx, dict):
+                rows.append({"from_wallet": tx.get("from_wallet"),
+                             "nonce": tx.get("nonce", 0),
+                             "block_id": block_id})
+    return _issue11_reconstruct_nonce_map(rows, height)
+
+
+def _issue11_nonce_map_matches_window(nonce_map, blocks):
+    """True iff every sender in the verified history+tip window
+    has sidecar next == its max window nonce + 1 exactly. The
+    window ends at the snapshot tip H, so a sender appearing in
+    it has no later confirmed tx: a missing, lower, or higher
+    sidecar value is provably wrong. Senders absent from the
+    window are sanity-checked only (by _issue11_clean_nonce_map).
+    Malformed window txs fail closed."""
+    if not isinstance(nonce_map, dict):
+        return False
+    expected = {}
+    for block in blocks or []:
+        if not isinstance(block, dict):
+            return False
+        txs = block.get("transactions") or []
+        if not isinstance(txs, list):
+            return False
+        for tx in txs:
+            if not isinstance(tx, dict):
+                return False
+            wallet = tx.get("from_wallet")
+            nonce = tx.get("nonce", 0)
+            if not isinstance(wallet, str):
+                return False
+            w = wallet.lower()
+            if (len(w) != 42 or not w.startswith("0x")
+                    or any(c not in "0123456789abcdef" for c in w[2:])):
+                return False
+            if isinstance(nonce, bool) or not isinstance(nonce, int) or nonce < 0:
+                return False
+            if nonce + 1 > expected.get(w, 0):
+                expected[w] = nonce + 1
+    return all(nonce_map.get(w) == nxt for w, nxt in expected.items())
+
+
 async def _state_snapshot_for_block(db, node, block_id: int) -> dict:
     """Full consensus-state snapshot at a given height.
 
@@ -36847,6 +36986,30 @@ class P2PNode:
                                     genesis_hash = genesis_row["hash"] if genesis_row else (getattr(self.node, "genesis_hash", "") or _node_genesis_hash or "")
                                     resp = {"height": tip2, "genesis_hash": genesis_hash,
                                             "state_root": root, "snapshot": snapshot, "tip_block": latest2}
+                                    # ISSUE11: optional account_nonces
+                                    # sidecar, read inside this same
+                                    # serve transaction at tip2 (the
+                                    # tip cannot advance mid-read).
+                                    # Outside the snapshot dict, so
+                                    # the state root is unchanged and
+                                    # old peers ignore it. Only
+                                    # next>0 rows; any read/validation
+                                    # failure omits the sidecar and
+                                    # the receiver reconstructs a
+                                    # lower bound instead.
+                                    try:
+                                        _nrows = await self.node.db.fetch(
+                                            "SELECT wallet, next_nonce FROM account_nonces WHERE next_nonce > 0")
+                                        _sidecar = _issue11_clean_nonce_map(
+                                            {str(_r["wallet"]): int(_r["next_nonce"])
+                                             for _r in (_nrows or [])})
+                                        if _sidecar is not None:
+                                            resp["account_nonces"] = _sidecar
+                                            resp["account_nonces_height"] = tip2
+                                        else:
+                                            logger.warning(f"[Sync] Snapshot at height {tip2}: account_nonces sidecar omitted (table failed validation)")
+                                    except Exception as _ne:
+                                        logger.warning(f"[Sync] Snapshot at height {tip2}: account_nonces sidecar omitted ({_ne})")
                                     payload = await _cpu(lambda: json.dumps(resp).encode())
                                     if len(payload) >= P2P_MAX_MESSAGE_BYTES - 65536:
                                         logger.warning(f"[Sync] Snapshot at height {tip2} is {len(payload)} bytes — over the P2P limit {P2P_MAX_MESSAGE_BYTES}, refusing to send")
@@ -39244,7 +39407,7 @@ class P2PNode:
             return None
         return got
 
-    async def _load_state_snapshot(self, snapshot: Dict, height: int) -> bool:
+    async def _load_state_snapshot(self, snapshot: Dict, height: int, account_nonces=None, window_blocks=None) -> bool:
         """R20: load a VERIFIED snapshot dict into the node's DB.
         For each table fully captured by the snapshot, DELETE all
         rows then INSERT the snapshot rows, inside one transaction
@@ -39254,7 +39417,23 @@ class P2PNode:
         re-established when each miner re-registers and
         state-syncs. SVF profiles are rebuilt from the snapshot
         params via svf_profile_bytes and persisted to the DB
-        profile table read at startup. Returns True on success."""
+        profile table read at startup. Returns True on success.
+        ISSUE11: account_nonces is the optional validated sidecar
+        map for exactly this height; when present-but-malformed the
+        load is rejected whole (never partially trusted). When
+        absent (old peer / rewind), account_nonces is rebuilt as a
+        lower bound from the local transactions table merged (max)
+        with the verified window_blocks (hist + tip) txs, so a
+        fresh join from an old peer still gets window senders
+        exact even though their txs were never inserted into the
+        local transactions table. Either way
+        the table is cleared and rebuilt inside the same DB
+        transaction, so no stale next-nonce survives the load."""
+        if account_nonces is not None:
+            account_nonces = _issue11_clean_nonce_map(account_nonces)
+            if account_nonces is None:
+                logger.warning(f"[Sync] Snapshot load at height {height}: malformed account_nonces sidecar — rejecting load")
+                return False
         db = self.node.db
         now = int(time.time())
         bals = {}
@@ -39382,12 +39561,45 @@ class P2PNode:
                     ep = int(epoch_id)
                     ws = ep * SVF_EPOCH_BLOCKS
                     await db.execute_dml(_ins("svf_certificates", ["evidence_epoch", "chain_id", "committee_epoch", "window_start_height", "window_end_height", "anchor_block_hash", "evidence_root", "group_public_key_id", "threshold_signature", "inclusion_block", "usable_from"]), ep, CHAIN_ID, SVF_COMMITTEE_EPOCH, ws, ws + SVF_EPOCH_BLOCKS - 1, c.get("anchor_block_hash", ""), c.get("evidence_root", ""), "", "", int(c.get("inclusion_block", 0)), int(c.get("usable_from", 0)))
+                # ISSUE11: clear + rebuild account_nonces atomically
+                # with the rest of the snapshot state.
+                await db.execute_dml("DELETE FROM account_nonces")
+                _nonce_map = account_nonces
+                if _nonce_map is None:
+                    _nrows = await db.fetch(
+                        "SELECT from_wallet, MAX(nonce) AS max_nonce FROM transactions "
+                        "WHERE block_id >= 0 AND block_id <= ? GROUP BY from_wallet"
+                        if db.db_type == "sqlite" else
+                        "SELECT from_wallet, MAX(nonce) AS max_nonce FROM transactions "
+                        "WHERE block_id >= 0 AND block_id <= $1 GROUP BY from_wallet",
+                        height)
+                    _nonce_map = _issue11_reconstruct_nonce_map(_nrows, height)
+                    for _wallet, _next in _issue11_nonce_map_from_blocks(
+                            window_blocks, height).items():
+                        if _next > _nonce_map.get(_wallet, 0):
+                            _nonce_map[_wallet] = _next
+                for _wallet, _next in sorted(_nonce_map.items()):
+                    await db.execute_dml(_ins("account_nonces", ["wallet", "next_nonce"]), _wallet, int(_next))
                 _snap_root = await _cpu(_state_root_from_snapshot, snapshot)
                 _snap_json = await _cpu(json.dumps, snapshot)
                 if db.db_type == "sqlite":
                     await db.execute_dml("INSERT OR REPLACE INTO state_snapshots (block_id, state_root, receipt_root, snapshot_data, created_at) VALUES (?, ?, ?, ?, ?)", height, _snap_root, "", _snap_json, now)
                 else:
                     await db.execute_dml("INSERT INTO state_snapshots (block_id, state_root, receipt_root, snapshot_data, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (block_id) DO UPDATE SET state_root = EXCLUDED.state_root, receipt_root = EXCLUDED.receipt_root, snapshot_data = EXCLUDED.snapshot_data, created_at = EXCLUDED.created_at", height, _snap_root, "", _snap_json, now)
+            # ISSUE11: drop stale in-memory confirmed nonces (a max
+            # from the pre-load chain/fork would otherwise survive
+            # the table rebuild); they reseed from account_nonces.
+            try:
+                _mp = getattr(self.node, "mempool", None)
+                if _mp is not None:
+                    if hasattr(_mp, "forget_confirmed"):
+                        _mp.forget_confirmed()
+                    else:
+                        _cn = getattr(_mp, "_confirmed_nonces", None)
+                        if isinstance(_cn, dict):
+                            _cn.clear()
+            except Exception:
+                pass
             return True
         except Exception as e:
             logger.warning(f"[Sync] Snapshot state load failed at height {height}: {e}")
@@ -39730,7 +39942,20 @@ class P2PNode:
             return False
         if not getattr(self.node, "genesis_hash", ""):
             self.node.genesis_hash = genesis_hash
-        if not await self._load_state_snapshot(snapshot, H):
+        # ISSUE11: trust the sidecar only when it claims exactly
+        # this height; absent/mismatched height (old peer) falls
+        # back to local lower-bound reconstruction in the load.
+        # A present sidecar must be well-formed and match every
+        # sender in the verified history+tip window exactly, or
+        # the whole snapshot is rejected before any state load.
+        _sidecar = None
+        if type(resp.get("account_nonces_height")) is int and resp.get("account_nonces_height") == H:
+            _sidecar = _issue11_clean_nonce_map(resp.get("account_nonces"))
+            if _sidecar is None or not _issue11_nonce_map_matches_window(_sidecar, list(hist) + [tip]):
+                logger.warning(f"[Sync] Snapshot sync rejected: account_nonces sidecar at height {H} malformed or inconsistent with verified window")
+                await self._rollback_snapshot_added(added, replaced)
+                return False
+        if not await self._load_state_snapshot(snapshot, H, account_nonces=_sidecar, window_blocks=list(hist) + [tip]):
             logger.warning("[Sync] Snapshot sync rejected: state load failed")
             await self._rollback_snapshot_added(added, replaced)
             return False
