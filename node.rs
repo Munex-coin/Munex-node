@@ -5597,6 +5597,34 @@ impl ConsensusEngine {
                     }
                 }
             }
+            if let Some(certs) = block.get("svf_epoch_certificates").and_then(Value::as_array) {
+                if let Some(cert) = certs.first() {
+                    let cert_epoch = cert.get("evidence_epoch").map(value_as_i64).unwrap_or(-1);
+                    if cert_epoch >= 0 {
+                        let cert_sig = cert
+                            .get("threshold_signature")
+                            .or_else(|| cert.get("signature"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let committee_epoch = cert.get("committee_epoch").map(value_as_i64).unwrap_or(0);
+                        let ws = cert_epoch * SVF_EPOCH_BLOCKS as i64;
+                        let we = ws + SVF_EPOCH_BLOCKS as i64 - 1;
+                        let _ = self.db.upsert_svf_certificate(
+                            cert_epoch,
+                            CHAIN_ID as i64,
+                            committee_epoch,
+                            ws,
+                            we,
+                            cert.get("anchor_block_hash").and_then(Value::as_str).unwrap_or(""),
+                            cert.get("evidence_root").and_then(Value::as_str).unwrap_or(""),
+                            cert.get("group_pubkey").and_then(Value::as_str).unwrap_or(""),
+                            cert_sig,
+                            block_id as i64,
+                            block_id as i64 + 1,
+                        );
+                    }
+                }
+            }
         }
 
         self.clear_hot_mazes();
@@ -30005,6 +30033,7 @@ pub const SVF_PROFILE_FAMILY_ID: u8 = 1;
 pub const SVF_PROFILE_SIZE: usize = 42;
 pub const SVF_GUARD_ADDRESS: &str = "0x0000000000000000000000000000000000000800";
 pub const SVF_PRUNE_MATURITY_LAG: u64 = 100;
+pub const SVF_CERT_FLOOR_MAX_AGE: u64 = SVF_PRUNE_MATURITY_LAG + 2 * SVF_EPOCH_BLOCKS;
 
 pub const SVF_PROFILE_DOMAIN: &[u8] = b"MCX-SVF-PROFILE-V1";
 pub const SVF_EPOCH_DOMAIN: &[u8] = b"MCX-SVF-EPOCH-V1";
@@ -30521,6 +30550,10 @@ pub fn compute_svf_prune_floor(db: &Database, height: u64) -> Option<u64> {
         }
         let complete = counts.get(&ep).copied().unwrap_or(0) >= SVF_EPOCH_BLOCKS;
         if !complete && ep != current_epoch {
+            continue;
+        }
+        let end_h = ep * SVF_EPOCH_BLOCKS + SVF_EPOCH_BLOCKS - 1;
+        if ep != current_epoch && height > end_h.saturating_add(SVF_CERT_FLOOR_MAX_AGE) {
             continue;
         }
         let start = ep * SVF_EPOCH_BLOCKS;

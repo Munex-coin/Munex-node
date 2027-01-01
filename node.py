@@ -4659,6 +4659,8 @@ SVF_PROFILE_SCHEMA_VERSION = 1
 SVF_PROFILE_FAMILY_ID = 1
 SVF_PROFILE_SIZE = 42
 SVF_EPOCH_BLOCKS = 100
+SVF_PRUNE_MATURITY_LAG = 100
+SVF_CERT_FLOOR_MAX_AGE = SVF_PRUNE_MATURITY_LAG + 2 * SVF_EPOCH_BLOCKS
 
 SVF_PROFILE_DOMAIN = b"MCX-SVF-PROFILE-V1"
 SVF_EPOCH_DOMAIN = b"MCX-SVF-EPOCH-V1"
@@ -31014,7 +31016,7 @@ class PoSWConsensus:
         self._mut_epoch_state.pop(maze_id, None)
         return row
 
-    def _svf_prepare_pending_certificate(self, block_id: int) -> None:
+    async def _svf_prepare_pending_certificate(self, block_id: int) -> None:
         # (non-test) key never generates a certificate here; real
         self._pending_svf_certificates = []
         try:
@@ -31038,7 +31040,9 @@ class PoSWConsensus:
                                                          _epoch * SVF_EPOCH_BLOCKS + SVF_EPOCH_BLOCKS)):
                     continue
                 _end = _epoch * SVF_EPOCH_BLOCKS + SVF_EPOCH_BLOCKS - 1
-                if not (_end + int(PRUNE_BLOCKS) < int(block_id)):
+                if not (_end + int(SVF_PRUNE_MATURITY_LAG) < int(block_id)):
+                    continue
+                if int(block_id) > _end + int(SVF_CERT_FLOOR_MAX_AGE):
                     continue
                 _root_entry = _roots.get(_epoch)
                 if _root_entry is None:
@@ -31051,6 +31055,10 @@ class PoSWConsensus:
                     if int(_b.get("id", -1)) == _end:
                         _anchor = _b.get("hash")
                         break
+                if not _anchor and getattr(self, "block_repo", None) is not None:
+                    _anchor_blk = await self.block_repo.get_by_id(_end)
+                    if _anchor_blk:
+                        _anchor = _anchor_blk.get("hash")
                 if not _anchor:
                     continue
                 # R50-STAGE-CERT-CACHE-1: reuse the certificate
@@ -31272,7 +31280,7 @@ class PoSWConsensus:
         # producer's wall clock is used HERE only — the verifier never
         # epoch. Test key only; a real key never generates here.
         _r50_svf0 = time.monotonic()
-        self._svf_prepare_pending_certificate(block_id)
+        await self._svf_prepare_pending_certificate(block_id)
         _r50_steps["svf_prepare"] = time.monotonic() - _r50_svf0
         unsigned_block = {
             "id": block_id,
@@ -40833,7 +40841,8 @@ class MicroCoreNode:
                 # so re-reading from scratch loses nothing.
                 self.svf_evidence_store = {}
                 tip_h = int(self.height or 0)
-                earliest_epoch = max(0, (tip_h - PRUNE_BLOCKS) // SVF_EPOCH_BLOCKS)
+                _ev_window = max(int(PRUNE_BLOCKS), int(SVF_CERT_FLOOR_MAX_AGE) + int(SVF_EPOCH_BLOCKS))
+                earliest_epoch = max(0, (tip_h - _ev_window) // SVF_EPOCH_BLOCKS)
                 if self.db.db_type == "sqlite":
                     rows = await self.db.fetch(
                         "SELECT epoch_id, height, block_hash, winner_pubkey, attested_size, attestation_weight, growth_present, record_hash FROM svf_evidence WHERE epoch_id >= ? ORDER BY epoch_id, height",
@@ -48060,6 +48069,9 @@ class MicroCoreNode:
                     continue
                 complete = counts.get(ep, 0) >= SVF_EPOCH_BLOCKS
                 if not complete and ep != current_epoch:
+                    continue
+                end_h = ep * SVF_EPOCH_BLOCKS + SVF_EPOCH_BLOCKS - 1
+                if ep != current_epoch and height > end_h + SVF_CERT_FLOOR_MAX_AGE:
                     continue
                 start = ep * SVF_EPOCH_BLOCKS
                 floor = start if floor is None else min(floor, start)
