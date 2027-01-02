@@ -3110,6 +3110,139 @@ MSG_SNAPSHOT = 0x13
 MSG_MAZE_REG = 0x14
 MSG_SIGN_REQ = 0x15
 MSG_SIGN_RESP = 0x16
+# Issue #12: optional per-peer zstd for block payloads only.
+MSG_BLOCKS_ZSTD = 0x17
+MSG_NEW_BLOCK_ZSTD = 0x18
+_ZSTD_TYPE_MAP = {MSG_BLOCKS_ZSTD: MSG_BLOCKS, MSG_NEW_BLOCK_ZSTD: MSG_NEW_BLOCK}
+_ZSTD_BASE_MAP = {MSG_BLOCKS: MSG_BLOCKS_ZSTD, MSG_NEW_BLOCK: MSG_NEW_BLOCK_ZSTD}
+_ZSTD_MIN_BYTES = 65536
+_ZSTD_MAX_WINDOW = 8 * 1024 * 1024
+try:
+    from compression import zstd as _zstd_mod
+    _ZSTD_KIND = "stdlib"
+except Exception:
+    try:
+        import zstandard as _zstd_mod
+        _ZSTD_KIND = "zstandard"
+    except Exception:
+        _zstd_mod = None
+        _ZSTD_KIND = None
+_ZSTD_AVAILABLE = _zstd_mod is not None
+_zstd_decomp_sem = None
+_zstd_decomp_sem_loop = None
+
+def _zstd_compress(data: bytes) -> bytes:
+    if _zstd_mod is None:
+        raise RuntimeError("zstd unavailable")
+    return _zstd_mod.compress(data, level=1)
+
+def _zstd_decompress_bounded(data: bytes, declared_len: int):
+    """Decode one zstd frame; output capped at declared_len+1.
+    Returns bytes of exactly declared_len, or None on any violation."""
+    if _zstd_mod is None or not isinstance(data, (bytes, bytearray)):
+        return None
+    if not isinstance(declared_len, int) or isinstance(declared_len, bool):
+        return None
+    if declared_len < 1 or declared_len > P2P_MAX_MESSAGE_BYTES:
+        return None
+    if len(data) < 1 or len(data) > P2P_MAX_MESSAGE_BYTES:
+        return None
+    if declared_len > len(data) * 100:
+        return None
+    try:
+        if _ZSTD_KIND == "zstandard":
+            reader = _zstd_mod.ZstdDecompressor(
+                max_window_size=_ZSTD_MAX_WINDOW).stream_reader(io.BytesIO(bytes(data)))
+            try:
+                out = bytearray()
+                while len(out) <= declared_len:
+                    piece = reader.read(min(262144, declared_len + 1 - len(out)))
+                    if not piece:
+                        break
+                    out += piece
+                if len(out) != declared_len:
+                    return None
+                if reader.read(1):
+                    return None
+                return bytes(out)
+            finally:
+                try:
+                    reader.close()
+                except Exception:
+                    pass
+        # stdlib compression.zstd: no max_window_size param (try anyway);
+        # the output cap below still bounds memory.
+        try:
+            obj = _zstd_mod.ZstdDecompressor(max_window_size=_ZSTD_MAX_WINDOW)
+        except TypeError:
+            obj = _zstd_mod.ZstdDecompressor()
+        out = bytearray()
+        pos = 0
+        while not obj.eof:
+            if getattr(obj, "needs_input", True):
+                if pos >= len(data):
+                    return None
+                chunk = bytes(data[pos:pos + 65536])
+                pos += len(chunk)
+            else:
+                chunk = b""
+            piece = obj.decompress(chunk, max_output_size=declared_len + 1 - len(out))
+            if not piece and not chunk and not getattr(obj, "needs_input", True):
+                return None
+            out += piece
+            if len(out) > declared_len:
+                return None
+        if pos < len(data) or getattr(obj, "unused_data", b""):
+            return None
+        return bytes(out) if len(out) == declared_len else None
+    except Exception:
+        return None
+
+def _zstd_unpack_payload(payload: bytes):
+    """4-byte BE original_len + one zstd frame -> bytes or None."""
+    if not isinstance(payload, (bytes, bytearray)) or len(payload) < 5:
+        return None
+    declared = struct.unpack(">I", bytes(payload[:4]))[0]
+    return _zstd_decompress_bounded(bytes(payload[4:]), declared)
+
+def _zstd_negotiated(remote_codecs, local_available=None) -> bool:
+    if local_available is None:
+        local_available = _ZSTD_AVAILABLE
+    if not local_available or not isinstance(remote_codecs, list):
+        return False
+    if len(remote_codecs) > 8 or not all(isinstance(c, str) for c in remote_codecs):
+        return False
+    return "zstd1" in remote_codecs
+
+def _zstd_maybe_compress(msg_type: int, payload: bytes):
+    """(msg_type, payload), compressed only if eligible and worthwhile."""
+    ztype = _ZSTD_BASE_MAP.get(msg_type)
+    if ztype is None or not _ZSTD_AVAILABLE or len(payload) < _ZSTD_MIN_BYTES:
+        return msg_type, payload
+    try:
+        zpayload = struct.pack(">I", len(payload)) + _zstd_compress(payload)
+    except Exception:
+        return msg_type, payload
+    # Receiver rejects ratio >100; never send what it must drop.
+    if len(zpayload) * 100 < len(payload) * 95 and len(payload) <= (len(zpayload) - 4) * 100:
+        return ztype, zpayload
+    return msg_type, payload
+
+def _zstd_decomp_semaphore():
+    global _zstd_decomp_sem, _zstd_decomp_sem_loop
+    loop = asyncio.get_running_loop()
+    if _zstd_decomp_sem is None or _zstd_decomp_sem_loop is not loop:
+        _zstd_decomp_sem = asyncio.Semaphore(4)
+        _zstd_decomp_sem_loop = loop
+    return _zstd_decomp_sem
+
+if _ZSTD_AVAILABLE:
+    try:
+        _probe = b"munex-zstd-selftest" * 64
+        if _zstd_decompress_bounded(_zstd_compress(_probe), len(_probe)) != _probe:
+            _ZSTD_AVAILABLE = False
+    except Exception:
+        _ZSTD_AVAILABLE = False
 
 GENESIS_FILE = "genesis.json"
 _node_genesis_hash = ""
@@ -8569,10 +8702,11 @@ class Database:
                         ip_address TEXT DEFAULT '', node_id TEXT DEFAULT '', version TEXT DEFAULT '',
                         active BOOLEAN DEFAULT TRUE, confirmed_balance BIGINT DEFAULT 0, password_hash TEXT DEFAULT '',
                         private_key_encrypted TEXT DEFAULT '', gas_collected BIGINT DEFAULT 0, maze_wins INTEGER DEFAULT 0,
-                        block_signing_pub TEXT
+                        block_signing_pub TEXT, reward_wallet TEXT DEFAULT ''
                     );
                     CREATE INDEX IF NOT EXISTS idx_miners_wallet ON miners(wallet);
                     CREATE INDEX IF NOT EXISTS idx_miners_active ON miners(active);
+                    ALTER TABLE miners ADD COLUMN IF NOT EXISTS reward_wallet TEXT DEFAULT '';
 
                     CREATE TABLE IF NOT EXISTS nodes (
                         node_id TEXT PRIMARY KEY, wallet TEXT NOT NULL, ip TEXT DEFAULT '', port INTEGER DEFAULT 0,
@@ -8858,7 +8992,7 @@ class Database:
                     SCHEMA_VERSION)
         else:
             self.cursor.executescript("""
-                CREATE TABLE IF NOT EXISTS miners (miner_id TEXT PRIMARY KEY, wallet TEXT NOT NULL, pub TEXT NOT NULL, rewards INTEGER DEFAULT 0, blocks INTEGER DEFAULT 0, slashes INTEGER DEFAULT 0, uptime INTEGER DEFAULT 0, today_uptime INTEGER DEFAULT 0, type TEXT DEFAULT 'web', liquidity INTEGER DEFAULT 0, fees INTEGER DEFAULT 0, last_ping REAL DEFAULT 0, banned_until REAL DEFAULT 0, created_at REAL DEFAULT 0, last_block INTEGER DEFAULT 0, consecutive_misses INTEGER DEFAULT 0, total_uptime INTEGER DEFAULT 0, ip_address TEXT DEFAULT '', node_id TEXT DEFAULT '', version TEXT DEFAULT '', active INTEGER DEFAULT 1, confirmed_balance INTEGER DEFAULT 0, password_hash TEXT DEFAULT '', private_key_encrypted TEXT DEFAULT '', gas_collected INTEGER DEFAULT 0, maze_wins INTEGER DEFAULT 0, block_signing_pub TEXT);
+                CREATE TABLE IF NOT EXISTS miners (miner_id TEXT PRIMARY KEY, wallet TEXT NOT NULL, pub TEXT NOT NULL, rewards INTEGER DEFAULT 0, blocks INTEGER DEFAULT 0, slashes INTEGER DEFAULT 0, uptime INTEGER DEFAULT 0, today_uptime INTEGER DEFAULT 0, type TEXT DEFAULT 'web', liquidity INTEGER DEFAULT 0, fees INTEGER DEFAULT 0, last_ping REAL DEFAULT 0, banned_until REAL DEFAULT 0, created_at REAL DEFAULT 0, last_block INTEGER DEFAULT 0, consecutive_misses INTEGER DEFAULT 0, total_uptime INTEGER DEFAULT 0, ip_address TEXT DEFAULT '', node_id TEXT DEFAULT '', version TEXT DEFAULT '', active INTEGER DEFAULT 1, confirmed_balance INTEGER DEFAULT 0, password_hash TEXT DEFAULT '', private_key_encrypted TEXT DEFAULT '', gas_collected INTEGER DEFAULT 0, maze_wins INTEGER DEFAULT 0, block_signing_pub TEXT, reward_wallet TEXT DEFAULT '');
                 CREATE INDEX IF NOT EXISTS idx_miners_wallet ON miners(wallet);
                 CREATE INDEX IF NOT EXISTS idx_miners_active ON miners(active);
                 CREATE TABLE IF NOT EXISTS nodes (node_id TEXT PRIMARY KEY, wallet TEXT NOT NULL, ip TEXT DEFAULT '', port INTEGER DEFAULT 0, last_seen REAL DEFAULT 0, height INTEGER DEFAULT 0, active INTEGER DEFAULT 1, rewards_earned INTEGER DEFAULT 0, version TEXT DEFAULT '', mining_enabled INTEGER DEFAULT 1, staking_enabled INTEGER DEFAULT 1, last_sync REAL DEFAULT 0, is_multisig_signer INTEGER DEFAULT 0, public_key TEXT DEFAULT '');
@@ -9142,6 +9276,8 @@ class Database:
             mncols = [row[1] for row in self.cursor.fetchall()]
             if "block_signing_pub" not in mncols:
                 self.cursor.execute("ALTER TABLE miners ADD COLUMN block_signing_pub TEXT")
+            if "reward_wallet" not in mncols:
+                self.cursor.execute("ALTER TABLE miners ADD COLUMN reward_wallet TEXT DEFAULT ''")
             self.cursor.execute(
                 "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
                 (SCHEMA_VERSION, time.time()))
@@ -9385,22 +9521,22 @@ class MinerRepo:
         if isinstance(priv_enc, dict): priv_enc = json.dumps(priv_enc)
         elif priv_enc is None: priv_enc = ''
         if self.db.db_type == "sqlite":
-            query = "INSERT INTO miners (miner_id,wallet,pub,rewards,blocks,slashes,uptime,today_uptime,type,liquidity,fees,last_ping,banned_until,created_at,last_block,consecutive_misses,total_uptime,ip_address,node_id,version,active,confirmed_balance,password_hash,private_key_encrypted,gas_collected,maze_wins,block_signing_pub) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
-            params = (miner['miner_id'], miner['wallet'], miner['pub'], miner.get('rewards',0), miner.get('blocks',0), miner.get('slashes',0), miner.get('uptime',0), miner.get('today_uptime',0), miner.get('type','web'), miner.get('liquidity',0), miner.get('fees',0), miner.get('last_ping',time.time()), miner.get('banned_until',0), miner.get('created_at',time.time()), miner.get('last_block',0), miner.get('consecutive_misses',0), miner.get('total_uptime',0), miner.get('ip_address',''), miner.get('node_id',''), miner.get('version',VERSION), 1 if miner.get('active',True) else 0, miner.get('confirmed_balance',0), miner.get('password_hash',''), priv_enc, miner.get('gas_collected',0), miner.get('maze_wins',0), miner.get('block_signing_pub',''))
+            query = "INSERT INTO miners (miner_id,wallet,pub,rewards,blocks,slashes,uptime,today_uptime,type,liquidity,fees,last_ping,banned_until,created_at,last_block,consecutive_misses,total_uptime,ip_address,node_id,version,active,confirmed_balance,password_hash,private_key_encrypted,gas_collected,maze_wins,block_signing_pub,reward_wallet) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            params = (miner['miner_id'], miner['wallet'], miner['pub'], miner.get('rewards',0), miner.get('blocks',0), miner.get('slashes',0), miner.get('uptime',0), miner.get('today_uptime',0), miner.get('type','web'), miner.get('liquidity',0), miner.get('fees',0), miner.get('last_ping',time.time()), miner.get('banned_until',0), miner.get('created_at',time.time()), miner.get('last_block',0), miner.get('consecutive_misses',0), miner.get('total_uptime',0), miner.get('ip_address',''), miner.get('node_id',''), miner.get('version',VERSION), 1 if miner.get('active',True) else 0, miner.get('confirmed_balance',0), miner.get('password_hash',''), priv_enc, miner.get('gas_collected',0), miner.get('maze_wins',0), miner.get('block_signing_pub',''), miner.get('reward_wallet','') or '')
         else:
-            query = "INSERT INTO miners (miner_id,wallet,pub,rewards,blocks,slashes,uptime,today_uptime,type,liquidity,fees,last_ping,banned_until,created_at,last_block,consecutive_misses,total_uptime,ip_address,node_id,version,active,confirmed_balance,password_hash,private_key_encrypted,gas_collected,maze_wins,block_signing_pub) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NOW(),$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)"
-            params = (miner['miner_id'], miner['wallet'], miner['pub'], miner.get('rewards',0), miner.get('blocks',0), miner.get('slashes',0), miner.get('uptime',0), miner.get('today_uptime',0), miner.get('type','web'), miner.get('liquidity',0), miner.get('fees',0), miner.get('last_ping',time.time()), miner.get('banned_until',0), miner.get('last_block',0), miner.get('consecutive_misses',0), miner.get('total_uptime',0), miner.get('ip_address',''), miner.get('node_id',''), miner.get('version',VERSION), miner.get('active',True), miner.get('confirmed_balance',0), miner.get('password_hash',''), priv_enc, miner.get('gas_collected',0), miner.get('maze_wins',0), miner.get('block_signing_pub',''))
+            query = "INSERT INTO miners (miner_id,wallet,pub,rewards,blocks,slashes,uptime,today_uptime,type,liquidity,fees,last_ping,banned_until,created_at,last_block,consecutive_misses,total_uptime,ip_address,node_id,version,active,confirmed_balance,password_hash,private_key_encrypted,gas_collected,maze_wins,block_signing_pub,reward_wallet) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NOW(),$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)"
+            params = (miner['miner_id'], miner['wallet'], miner['pub'], miner.get('rewards',0), miner.get('blocks',0), miner.get('slashes',0), miner.get('uptime',0), miner.get('today_uptime',0), miner.get('type','web'), miner.get('liquidity',0), miner.get('fees',0), miner.get('last_ping',time.time()), miner.get('banned_until',0), miner.get('last_block',0), miner.get('consecutive_misses',0), miner.get('total_uptime',0), miner.get('ip_address',''), miner.get('node_id',''), miner.get('version',VERSION), miner.get('active',True), miner.get('confirmed_balance',0), miner.get('password_hash',''), priv_enc, miner.get('gas_collected',0), miner.get('maze_wins',0), miner.get('block_signing_pub',''), miner.get('reward_wallet','') or '')
         await self.db.execute_dml(query, *params)
     async def update(self, miner):
         priv_enc = miner.get('private_key_encrypted')
         if isinstance(priv_enc, dict): priv_enc = json.dumps(priv_enc)
         elif priv_enc is None: priv_enc = ''
         if self.db.db_type == "sqlite":
-            query = "UPDATE miners SET wallet=?,pub=?,rewards=?,blocks=?,slashes=?,uptime=?,today_uptime=?,type=?,liquidity=?,fees=?,last_ping=?,banned_until=?,last_block=?,consecutive_misses=?,total_uptime=?,ip_address=?,node_id=?,version=?,active=?,confirmed_balance=?,password_hash=?,private_key_encrypted=?,gas_collected=?,maze_wins=?,block_signing_pub=? WHERE miner_id=?"
-            params = (miner['wallet'], miner['pub'], miner['rewards'], miner['blocks'], miner['slashes'], miner['uptime'], miner['today_uptime'], miner['type'], miner['liquidity'], miner['fees'], miner['last_ping'], miner['banned_until'], miner['last_block'], miner['consecutive_misses'], miner['total_uptime'], miner['ip_address'], miner['node_id'], miner['version'], 1 if miner['active'] else 0, miner['confirmed_balance'], miner['password_hash'], priv_enc, miner['gas_collected'], miner['maze_wins'], miner.get('block_signing_pub',''), miner['miner_id'])
+            query = "UPDATE miners SET wallet=?,pub=?,rewards=?,blocks=?,slashes=?,uptime=?,today_uptime=?,type=?,liquidity=?,fees=?,last_ping=?,banned_until=?,last_block=?,consecutive_misses=?,total_uptime=?,ip_address=?,node_id=?,version=?,active=?,confirmed_balance=?,password_hash=?,private_key_encrypted=?,gas_collected=?,maze_wins=?,block_signing_pub=?,reward_wallet=? WHERE miner_id=?"
+            params = (miner['wallet'], miner['pub'], miner['rewards'], miner['blocks'], miner['slashes'], miner['uptime'], miner['today_uptime'], miner['type'], miner['liquidity'], miner['fees'], miner['last_ping'], miner['banned_until'], miner['last_block'], miner['consecutive_misses'], miner['total_uptime'], miner['ip_address'], miner['node_id'], miner['version'], 1 if miner['active'] else 0, miner['confirmed_balance'], miner['password_hash'], priv_enc, miner['gas_collected'], miner['maze_wins'], miner.get('block_signing_pub',''), miner.get('reward_wallet','') or '', miner['miner_id'])
         else:
-            query = "UPDATE miners SET wallet=$2,pub=$3,rewards=$4,blocks=$5,slashes=$6,uptime=$7,today_uptime=$8,type=$9,liquidity=$10,fees=$11,last_ping=$12,banned_until=$13,last_block=$14,consecutive_misses=$15,total_uptime=$16,ip_address=$17,node_id=$18,version=$19,active=$20,confirmed_balance=$21,password_hash=$22,private_key_encrypted=$23,gas_collected=$24,maze_wins=$25,block_signing_pub=$26 WHERE miner_id=$1"
-            params = (miner['miner_id'], miner['wallet'], miner['pub'], miner['rewards'], miner['blocks'], miner['slashes'], miner['uptime'], miner['today_uptime'], miner['type'], miner['liquidity'], miner['fees'], miner['last_ping'], miner['banned_until'], miner['last_block'], miner['consecutive_misses'], miner['total_uptime'], miner['ip_address'], miner['node_id'], miner['version'], miner['active'], miner['confirmed_balance'], miner['password_hash'], priv_enc, miner['gas_collected'], miner['maze_wins'], miner.get('block_signing_pub',''))
+            query = "UPDATE miners SET wallet=$2,pub=$3,rewards=$4,blocks=$5,slashes=$6,uptime=$7,today_uptime=$8,type=$9,liquidity=$10,fees=$11,last_ping=$12,banned_until=$13,last_block=$14,consecutive_misses=$15,total_uptime=$16,ip_address=$17,node_id=$18,version=$19,active=$20,confirmed_balance=$21,password_hash=$22,private_key_encrypted=$23,gas_collected=$24,maze_wins=$25,block_signing_pub=$26,reward_wallet=$27 WHERE miner_id=$1"
+            params = (miner['miner_id'], miner['wallet'], miner['pub'], miner['rewards'], miner['blocks'], miner['slashes'], miner['uptime'], miner['today_uptime'], miner['type'], miner['liquidity'], miner['fees'], miner['last_ping'], miner['banned_until'], miner['last_block'], miner['consecutive_misses'], miner['total_uptime'], miner['ip_address'], miner['node_id'], miner['version'], miner['active'], miner['confirmed_balance'], miner['password_hash'], priv_enc, miner['gas_collected'], miner['maze_wins'], miner.get('block_signing_pub',''), miner.get('reward_wallet','') or '')
         await self.db.execute_dml(query, *params)
     async def get(self, miner_id):
         query = "SELECT * FROM miners WHERE miner_id = ?" if self.db.db_type == "sqlite" else "SELECT * FROM miners WHERE miner_id = $1"
@@ -31537,7 +31673,7 @@ class PoSWConsensus:
                 winner_miner = await self.miner_repo.get(winner_miner_id)
                 if winner_miner:
                     # credit left a permanent +reward phantom whenever the
-                    _seal_w = winner_miner['wallet']
+                    _seal_w = winner_miner.get('reward_wallet') or winner_miner['wallet']
                     if _seal_w == _seal_wallet:
                         _pre_bal = _seal_pre_bal
                     else:
@@ -31570,7 +31706,7 @@ class PoSWConsensus:
                     "goaly": int(_fr.get("goaly") or 0),
                     "goalz": int(_fr.get("goalz") or 0),
                 }
-            _credit_w = winner_miner['wallet'] if winner_miner_id else ""
+            _credit_w = (winner_miner.get('reward_wallet') or winner_miner['wallet']) if winner_miner_id else ""
             _snap = _canonical_state_snapshot(_snap)
             if _credit_w and int(total_reward) > 0:
                 _cw = str(_credit_w).lower()
@@ -31589,7 +31725,7 @@ class PoSWConsensus:
         if winner_miner_id:
             _rwm = await self.miner_repo.get(winner_miner_id)
             if _rwm:
-                _reward_wallet = _rwm.get("wallet", "")
+                _reward_wallet = _rwm.get("reward_wallet") or _rwm.get("wallet", "")
         # producer's wall clock is used HERE only — the verifier never
         # epoch. Test key only; a real key never generates here.
         _r50_svf0 = time.monotonic()
@@ -31706,8 +31842,8 @@ class PoSWConsensus:
             if not reward_credited or winner_miner is None:
                 return
             try:
-                _cur = int(await self.balance_repo.get(winner_miner['wallet']) or 0)
-                await self.node.state_trie.put(f"balance:{winner_miner['wallet']}", _cur)
+                _cur = int(await self.balance_repo.get(winner_miner.get('reward_wallet') or winner_miner['wallet']) or 0)
+                await self.node.state_trie.put(f"balance:{winner_miner.get('reward_wallet') or winner_miner['wallet']}", _cur)
                 await self.node.state_trie.commit()
                 logger.warning(f"[SIGN-FAIL-ROLLBACK] Reverted trie credit {total_reward} for {winner_miner['wallet'][:16]} after failed seal attempt of block {block_id}")
             except Exception as _rb_e:
@@ -31950,7 +32086,7 @@ class PoSWConsensus:
                     async with await self.node.db.transaction():
                         await self.block_repo.create(block)
                         if reward_credited and winner_miner is not None:
-                            await self.balance_repo.add(winner_miner['wallet'], total_reward)
+                            await self.balance_repo.add(winner_miner.get('reward_wallet') or winner_miner['wallet'], total_reward)
                         if svf_active_at(_svf_block_id):
                             _ev_epoch = _svf_block_id // SVF_EPOCH_BLOCKS
                             _epoch_recs = self.node.svf_evidence_store.get(_ev_epoch, [])
@@ -34233,8 +34369,8 @@ class PoSWConsensus:
                 if not reward_credited or winner_miner is None:
                     return
                 try:
-                    _cur = int(await self.balance_repo.get(winner_miner['wallet']) or 0)
-                    await self.node.state_trie.put(f"balance:{winner_miner['wallet']}", _cur)
+                    _cur = int(await self.balance_repo.get(winner_miner.get('reward_wallet') or winner_miner['wallet']) or 0)
+                    await self.node.state_trie.put(f"balance:{winner_miner.get('reward_wallet') or winner_miner['wallet']}", _cur)
                     await self.node.state_trie.commit()
                     logger.warning(f"[SIGN-FAIL-ROLLBACK] Reverted trie credit {total_reward} for {winner_miner['wallet'][:16]} after failed seal attempt of block {block_id}")
                 except Exception as _rb_e:
@@ -35235,6 +35371,7 @@ class EncryptedPeer:
     banned: bool = False
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pqe: bool = False
+    zstd_codec: bool = False
     send_queue: asyncio.PriorityQueue = field(
         default_factory=lambda: asyncio.PriorityQueue(maxsize=1000))
     _send_counter: int = 0
@@ -35751,6 +35888,8 @@ async def perform_handshake(reader: asyncio.StreamReader, writer: asyncio.Stream
         hello_dict["want_genesis"] = True
     if _node_genesis_hash and _node_genesis_data:
         hello_dict["genesis_body"] = _node_genesis_data
+    if _ZSTD_AVAILABLE:
+        hello_dict["codecs"] = ["zstd1"]
     if priv_mlkem:
         hello_dict["pqe"] = True
         hello_dict["pqe_pub"] = pub_mlkem_raw.hex()
@@ -35961,7 +36100,10 @@ async def perform_handshake(reader: asyncio.StreamReader, writer: asyncio.Stream
         last_seen=time.time(),
         p2p_port=remote_hello.get("p2p_port", P2P_PORT),
         pqe=pqe_active,
+        zstd_codec=_zstd_negotiated(remote_hello.get("codecs")),
     )
+    if peer.zstd_codec:
+        logger.info(f"[P2P] zstd1 codec negotiated with {addr_str}")
     return peer
 
 
@@ -36769,6 +36911,17 @@ class P2PNode:
 
     async def _process_message(self, peer: EncryptedPeer, msg_type: int, data: bytes):
         peer.last_seen = time.time()
+        if msg_type in _ZSTD_TYPE_MAP:
+            # Already AES-GCM authenticated in _peer_loop.
+            if not getattr(peer, "zstd_codec", False):
+                self._update_reputation(peer, "protocol_violation")
+                return
+            async with _zstd_decomp_semaphore():
+                _plain = await _cpu(_zstd_unpack_payload, data)
+            if _plain is None:
+                self._update_reputation(peer, "protocol_violation")
+                return
+            msg_type, data = _ZSTD_TYPE_MAP[msg_type], _plain
         if not self._check_rate_limit(peer, msg_type):
             return
 
@@ -37505,7 +37658,7 @@ class P2PNode:
         # direct reply — it must not starve behind block
         # traffic (a queued snapshot once sat unsent past
         # the requester's 30 s timeout).
-        if msg_type in (MSG_BLOCKS, MSG_NEW_BLOCK, MSG_CHECKPOINT, MSG_GET_CHECKPOINT, MSG_SNAPSHOT,
+        if msg_type in (MSG_BLOCKS, MSG_NEW_BLOCK, MSG_BLOCKS_ZSTD, MSG_NEW_BLOCK_ZSTD, MSG_CHECKPOINT, MSG_GET_CHECKPOINT, MSG_SNAPSHOT,
                       MSG_MAZE_REG, MSG_SIGN_REQ, MSG_SIGN_RESP):
             return 0
         if msg_type in (MSG_PING, MSG_PONG, MSG_STATUS, MSG_GET_STATUS, MSG_GET_SNAPSHOT):
@@ -37549,14 +37702,24 @@ class P2PNode:
             except Exception:
                 pass
 
-    async def _send_message(self, peer: EncryptedPeer, msg_type: int, payload: bytes):
+    async def _send_message(self, peer: EncryptedPeer, msg_type: int, payload: bytes,
+                            _precompressed=None):
         """Enqueue a message for the peer's writer. Never blocks on socket I/O."""
         if peer.banned:
             return
-        prio = self._msg_priority(msg_type)
         peer._send_counter += 1
+        _ctr = peer._send_counter
+        if _precompressed is not None and getattr(peer, "zstd_codec", False):
+            msg_type, payload = _precompressed
+        elif (getattr(peer, "zstd_codec", False) and msg_type in _ZSTD_BASE_MAP
+                and len(payload) >= _ZSTD_MIN_BYTES):
+            try:
+                msg_type, payload = await _cpu(_zstd_maybe_compress, msg_type, payload)
+            except Exception:
+                pass
+        prio = self._msg_priority(msg_type)
         try:
-            peer.send_queue.put_nowait((prio, peer._send_counter, msg_type, payload))
+            peer.send_queue.put_nowait((prio, _ctr, msg_type, payload))
             return True
         except asyncio.QueueFull:
             # R24 (F10): a full local send queue is OUR
@@ -37580,9 +37743,19 @@ class P2PNode:
             selected = peers_list
         else:
             selected = random.sample(peers_list, self.gossip_fanout)
+        _pre = None
+        if (msg_type in _ZSTD_BASE_MAP and len(payload) >= _ZSTD_MIN_BYTES
+                and any(getattr(p, "zstd_codec", False) for p in selected)):
+            try:
+                _cand = await _cpu(_zstd_maybe_compress, msg_type, payload)
+                if _cand[0] in _ZSTD_TYPE_MAP:
+                    _pre = _cand
+            except Exception:
+                _pre = None
         _delivered = 0
         for peer in selected:
-            if await self._send_message(peer, msg_type, payload):
+            if await self._send_message(peer, msg_type, payload,
+                                        _precompressed=_pre):
                 _delivered += 1
         return _delivered
 
@@ -44487,7 +44660,8 @@ class MicroCoreNode:
 
     async def register_miner(self, miner_id: str, wallet: str, pub_key: str,
                              signature: str, timestamp: int, block_signing_pub: str = None,
-                             takeover_sig: str = None) -> bool:
+                             takeover_sig: str = None, reward_wallet: str = None,
+                             reward_signature: str = None) -> bool:
         try:
             if abs(int(time.time()) - int(timestamp)) > 120:
                 return False
@@ -44505,6 +44679,18 @@ class MicroCoreNode:
                     return False
             except Exception as e:
                 logger.warning(f"[MINER] Invalid block_signing_pub from {miner_id[:16]}: {e}")
+                return False
+        # POOL-REWARD-1: signed reward_wallet override (pool mining).
+        # Identity key signs MCXREWARD|miner_id|wallet|reward_wallet|ts.
+        # Empty/absent clears override (solo). Invalid -> reject register.
+        _rw = str(reward_wallet or "").strip().lower()
+        if _rw:
+            if not re.fullmatch(r"0x[0-9a-f]{40}", _rw):
+                logger.warning(f"[MINER] Invalid reward_wallet format from {miner_id[:16]}")
+                return False
+            _rw_msg = f"MCXREWARD|{miner_id}|{wallet.lower()}|{_rw}|{timestamp}"
+            if not reward_signature or not verify_signature(pub_key, _rw_msg, reward_signature):
+                logger.warning(f"[MINER] reward_wallet signature invalid for {miner_id[:16]}")
                 return False
         existing = await self.miner_repo.get(miner_id)
         if existing:
@@ -44535,6 +44721,7 @@ class MicroCoreNode:
                 # compares against the new key, not a stale one.
                 if block_signing_pub:
                     existing['block_signing_pub'] = block_signing_pub
+            existing['reward_wallet'] = _rw
             now = time.time()
             if existing.get('banned_until', 0) > now:
                 logger.info(f"[MINER] Re-registration rejected for {miner_id[:16]}: still banned for {existing['banned_until'] - now:.0f}s")
@@ -44569,6 +44756,7 @@ class MicroCoreNode:
             'wallet': wallet,
             'pub': pub_key,
             'block_signing_pub': block_signing_pub or pub_key,
+            'reward_wallet': _rw,
             'rewards': 0,
             'blocks': 0,
             'slashes': 0,
@@ -51596,12 +51784,14 @@ class MicroCoreNode:
                 timestamp = data.get("timestamp", int(time.time()))
                 block_signing_pub = data.get("block_signing_pub")
                 takeover_sig = data.get("takeover_sig")
+                reward_wallet = data.get("reward_wallet")
+                reward_signature = data.get("reward_signature")
                 # FIX 6 (R48): remember last_ping before register_miner
                 # refreshes it - a rejected reconnect must not re-arm
                 # the cleanup timer (restored below on R15 rejection).
                 _prev_row = await self.miner_repo.get(miner_id)
                 _prev_ping = _prev_row.get('last_ping') if _prev_row else None
-                ok = await self.register_miner(miner_id, wallet, pub_key, sig, timestamp, block_signing_pub, takeover_sig)
+                ok = await self.register_miner(miner_id, wallet, pub_key, sig, timestamp, block_signing_pub, takeover_sig, reward_wallet, reward_signature)
                 if ok:
                     # R15: a live connection already holds this miner_id
                     # (a second device on the same wallet). Do not let
