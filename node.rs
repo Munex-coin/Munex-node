@@ -3420,6 +3420,28 @@ impl ConsensusEngine {
             for k in keys { m.remove(&k); }
         }
     }
+    /// PREP17218-1: does the producer quarantine loop actually
+    /// reach the verdict step for this pending entry? Mirrors
+    /// the loop's early continues exactly (parent-immediate
+    /// static catch, nonce-less growth above the deterministic
+    /// prior, invalid size, already in valid_catch). Entries
+    /// failing those cheap checks were fully verified in the
+    /// parallel _pend_verdicts precompute and the verdict then
+    /// discarded (log mydykx2m: pending_quarantine median
+    /// 16212ms, ~12 invalid entries/block). Nonce-less entries
+    /// passing prior+size still get a verdict: prior/size do
+    /// NOT prove root match or verify-prior growth, and
+    /// sealing them unverified would fail final self-verify
+    /// with the entry still queued (stuck round), so they are
+    /// quarantined entry-exact here as before.
+    pub(crate) fn quarantine_needs_verdict(parent_immediate: bool, caught: bool,
+        has_mut: bool, new_size: i64, psz: Option<i64>, in_valid_catch: bool) -> bool {
+        if parent_immediate && caught && !has_mut { return false; }
+        if !caught && new_size > psz.unwrap_or(MIN_MAZE_SIZE as i64) { return false; }
+        if valid_maze_size(new_size).is_none() { return false; }
+        if in_valid_catch { return false; }
+        true
+    }
     /// Exact-entry proof verdict, shared by valid_catch,
     /// pending_quarantine and att_r71 stages. Key includes
     /// label + block_id + exact entry JSON: the old
@@ -3900,7 +3922,9 @@ impl ConsensusEngine {
         let pmaze = self.maze_cache.get_or_generate(parent_seed, parent_size, parent_density, parent_turbulence)?;
         if pmaze.root_hex == parent_mazeroot {
             let mut g = self.root_verify_cache.lock();
-            if g.len() > 16384 { g.clear(); }
+            // PREP17218-1: evict-quarter, not clear-all (clear-all
+            // forced full root/frozen regen next prep).
+            Self::wedge_evict_quarter_set(&mut g);
             g.insert(rk);
             return Ok(true);
         }
@@ -3918,7 +3942,9 @@ impl ConsensusEngine {
             info!("[Verify] Block {block_id} parent maze root proven by sealed walk (block {src_id}, size {parent_size}, density {pdens}) for {} -- claimed parent seed/density were stale producer fields, root exact",
                 &miner_id[..miner_id.len().min(16)]);
             let mut g = self.root_verify_cache.lock();
-            if g.len() > 16384 { g.clear(); }
+            // PREP17218-1: evict-quarter, not clear-all (clear-all
+            // forced full root/frozen regen next prep).
+            Self::wedge_evict_quarter_set(&mut g);
             g.insert(rk);
             return Ok(true);
         }
@@ -3973,6 +3999,50 @@ impl ConsensusEngine {
             .unwrap_or(0)
             .max(0) as u32;
 
+        // PREP17218-1: cheap structural catch checks first.
+        // These predicates are re-checked verbatim below; running
+        // them before root/parent/frozen maze generation means a
+        // structurally invalid catch (bad parent size/direction/
+        // jump/bounds/step) no longer pays size^3 generation
+        // before rejection. Accept/reject unchanged; only which
+        // error is reported first can differ.
+        if entry.get("caught_at_nonce").is_some_and(|v| !v.is_null()) {
+            let psize_i = entry.get("parent_size").map(value_as_i64).unwrap_or(0);
+            let psize = valid_maze_size(psize_i).ok_or_else(|| {
+                format!("block {block_id} {label}: invalid parent size {psize_i} for {mid}")
+            })?;
+            let dir = entry.get("caught_by_direction").and_then(Value::as_str).unwrap_or("");
+            let (dx, dy, dz) = dir_delta(dir)
+                .ok_or_else(|| format!("block {block_id} {label}: invalid direction '{dir}'"))?;
+            let ppos = entry.get("parent_pos").and_then(Value::as_array)
+                .filter(|a| a.len() == 3)
+                .ok_or_else(|| format!("block {block_id} {label}: missing parent_pos"))?;
+            let pgoal = entry.get("parent_goal").and_then(Value::as_array)
+                .filter(|a| a.len() == 3)
+                .ok_or_else(|| format!("block {block_id} {label}: missing parent_goal"))?;
+            if new_size != psize + 1 {
+                return Err(format!(
+                    "block {block_id} {label}: size jump {psize}->{new_size} != +1"
+                ));
+            }
+            if entry.get("parent_seed").and_then(Value::as_str).unwrap_or("").is_empty() {
+                return Err(format!(
+                    "block {block_id} {label}: growth missing provenance fields for {mid}"
+                ));
+            }
+            let (px, py, pz) = (value_as_i64(&ppos[0]), value_as_i64(&ppos[1]), value_as_i64(&ppos[2]));
+            let ps_i = psize as i64;
+            if !(0 <= px && px < ps_i && 0 <= py && py < ps_i && 0 <= pz && pz < ps_i) {
+                return Err(format!("block {block_id} {label}: parent_pos out of bounds"));
+            }
+            let (gx, gy, gz) = (value_as_i64(&pgoal[0]), value_as_i64(&pgoal[1]), value_as_i64(&pgoal[2]));
+            if (px + dx as i64, py + dy as i64, pz + dz as i64) != (gx, gy, gz) {
+                return Err(format!(
+                    "block {block_id} {label}: step to goal mismatch for {mid}"
+                ));
+            }
+        }
+
         if !seed.is_empty() {
             let claimed_root = entry.get("mazeroot").and_then(Value::as_str).unwrap_or("");
             // PREP13667: deterministic root check, cached.
@@ -3987,7 +4057,7 @@ impl ConsensusEngine {
                     ));
                 }
                 let mut g = self.root_verify_cache.lock();
-                if g.len() > 16384 { g.clear(); }
+                Self::wedge_evict_quarter_set(&mut g);
                 g.insert(_rk);
             }
         }
@@ -4093,10 +4163,11 @@ impl ConsensusEngine {
                     let block_marker = same_block
                         .and_then(|b| b.get("build_marker").or_else(|| b.get("build")))
                         .and_then(Value::as_str).unwrap_or("");
+                    // PREP17218-1: marker-only query; decoding the
+                    // full parent proof per catch entry was pure
+                    // waste (same string get_block_by_id returns).
                     let parent_marker = if block_id > 0 {
-                        self.db.get_block_by_id(block_id - 1).ok().flatten()
-                            .and_then(|b| b.get("build_marker").or_else(|| b.get("build"))
-                                .and_then(Value::as_str).map(|m| m.to_string()))
+                        self.db.get_block_marker_by_id(block_id - 1).ok().flatten()
                             .unwrap_or_default()
                     } else { String::new() };
                     if mutation_era_marker(&block_marker)
@@ -4143,8 +4214,12 @@ impl ConsensusEngine {
                     if entropy_hash.len() != 64 || hex::decode(entropy_hash).is_err() {
                         return Err(format!("block {block_id} {label}: bad mut_entropy_hash for {mid}"));
                     }
-                    if let Ok(Some(eblock)) = self.db.get_block_by_id(entropy_height) {
-                        let chain_hash = eblock.get("hash").and_then(Value::as_str).unwrap_or("");
+                    // PREP17218-1: hash-column-only query (exact
+                    // same value decode_block_row exposes as
+                    // "hash"); full proof decode per catch entry
+                    // dominated valid_catch CPU at height 17k.
+                    if let Ok(Some(chain_hash)) = self.db.get_block_hash_by_id(entropy_height) {
+                        let chain_hash = chain_hash.as_str();
                         if !chain_hash.eq_ignore_ascii_case(entropy_hash) {
                             return Err(format!(
                                 "block {block_id} {label}: mut_entropy_hash mismatch at height {entropy_height} for {mid}"
@@ -4183,7 +4258,7 @@ impl ConsensusEngine {
                             ));
                         }
                         let mut g = self.root_verify_cache.lock();
-                        if g.len() > 16384 { g.clear(); }
+                        Self::wedge_evict_quarter_set(&mut g);
                         g.insert(_fk);
                     }
                 }
@@ -9660,45 +9735,42 @@ impl ConsensusEngine {
             // proof. Unknown maze base is MIN, not local live size.
             let pending_vals: Vec<Value> = pending_updates.iter()
                 .map(|u| serde_json::to_value(u).unwrap_or_default()).collect();
-            // IMMEDIATE prewarm bound: attestation proofs first,
-            // then pending catches smallest-first, cap 160 specs,
-            // pending size>40 not prewarmed (sequential verify
-            // generates on demand; prewarm is only an optimisation
-            // and was 2821ms in log my9ua230). Dedupe/cache-skip
-            // inside prewarm_parallel unchanged.
+            // IMMEDIATE prewarm bound, PREP17218-1 reorder:
+            // pending catches first (valid_catch verifies them
+            // next; att proofs are mostly the same entries or
+            // already root-cached), then attestation proofs,
+            // smallest-first within pending, cap 160 UNIQUE specs
+            // (duplicates previously ate the cap: att entry ==
+            // pending entry, new+parent repeats), pending
+            // size>40 not prewarmed. Prewarm is only an
+            // optimisation; order/dedupe cannot change verdicts.
             {
                 let mut specs: Vec<(String, usize, u32, u32)> = Vec::new();
-                let mut push_spec = |specs: &mut Vec<(String, usize, u32, u32)>, seed: &str, size: i64, dens: i64, turb: i64| {
+                let mut seen_specs: HashSet<(String, usize, u32, u32)> = HashSet::new();
+                let mut push_spec = |specs: &mut Vec<(String, usize, u32, u32)>,
+                                     seen: &mut HashSet<(String, usize, u32, u32)>,
+                                     seed: &str, size: i64, dens: i64, turb: i64| {
                     if specs.len() >= 160 { return; }
                     if !seed.is_empty() {
                         if let Some(sz) = valid_maze_size(size) {
-                            specs.push((seed.to_string(), sz,
-                                dens.max(0) as u32, turb.max(0) as u32));
+                            let k = (seed.to_string(), sz,
+                                dens.max(0) as u32, turb.max(0) as u32);
+                            if seen.insert(k.clone()) { specs.push(k); }
                         }
                     }
                 };
-                for u in att_proofs.iter() {
-                    push_spec(&mut specs, u.get("seed").and_then(Value::as_str).unwrap_or(""),
-                        u.get("new_size").map(value_as_i64).unwrap_or(0),
-                        u.get("new_density").map(value_as_i64).unwrap_or(0),
-                        u.get("turbulenceppm").map(value_as_i64).unwrap_or(0));
-                    push_spec(&mut specs, u.get("parent_seed").and_then(Value::as_str).unwrap_or(""),
-                        u.get("parent_size").map(value_as_i64).unwrap_or(0),
-                        u.get("parent_density").map(value_as_i64).unwrap_or(0),
-                        u.get("parent_turbulence").map(value_as_i64).unwrap_or(0));
-                }
                 let mut pend_caught: Vec<&Value> = pending_vals.iter()
                     .filter(|u| u.get("caught_at_nonce").is_some_and(|v| !v.is_null()))
                     .filter(|u| u.get("new_size").map(value_as_i64).unwrap_or(0) <= 40)
                     .collect();
                 pend_caught.sort_by_key(|u| u.get("new_size").map(value_as_i64).unwrap_or(0));
-                for u in pend_caught {
+                for u in pend_caught.iter().copied().chain(att_proofs.iter()) {
                     if specs.len() >= 160 { break; }
-                    push_spec(&mut specs, u.get("seed").and_then(Value::as_str).unwrap_or(""),
+                    push_spec(&mut specs, &mut seen_specs, u.get("seed").and_then(Value::as_str).unwrap_or(""),
                         u.get("new_size").map(value_as_i64).unwrap_or(0),
                         u.get("new_density").map(value_as_i64).unwrap_or(0),
                         u.get("turbulenceppm").map(value_as_i64).unwrap_or(0));
-                    push_spec(&mut specs, u.get("parent_seed").and_then(Value::as_str).unwrap_or(""),
+                    push_spec(&mut specs, &mut seen_specs, u.get("parent_seed").and_then(Value::as_str).unwrap_or(""),
                         u.get("parent_size").map(value_as_i64).unwrap_or(0),
                         u.get("parent_density").map(value_as_i64).unwrap_or(0),
                         u.get("parent_turbulence").map(value_as_i64).unwrap_or(0));
@@ -9713,15 +9785,33 @@ impl ConsensusEngine {
             // deterministic collect by index into a set.
             let valid_catch: std::collections::HashSet<usize> = {
                 use rayon::prelude::*;
-                pending_vals.par_iter().enumerate()
-                .filter(|(_, u)| u.get("caught_at_nonce").is_some_and(|v| !v.is_null())
-                    && !(parent_immediate && !u.get("mut_epoch").is_some_and(|v| !v.is_null())))
-                .filter(|(_, u)| {
-                    // P2P-WEDGE-1: unified exact-entry verdict
-                    // cache shared with quarantine/att stages.
-                    self.verify_entry_cached(block_id, u, "maze_update").is_ok()
-                })
-                .map(|(i, _)| i).collect()
+                // PREP17218-1: exact-duplicate pending entries
+                // verified once; parallel duplicates all missed
+                // the verdict cache simultaneously and re-ran
+                // full generation. Verdict expands to every
+                // duplicate index, output identical.
+                let mut uniq: Vec<usize> = Vec::new();
+                let mut seen_entry: HashMap<String, usize> = HashMap::new();
+                let mut dup_of: HashMap<usize, usize> = HashMap::new();
+                for (i, u) in pending_vals.iter().enumerate() {
+                    if !(u.get("caught_at_nonce").is_some_and(|v| !v.is_null())
+                        && !(parent_immediate && !u.get("mut_epoch").is_some_and(|v| !v.is_null()))) {
+                        continue;
+                    }
+                    let k = u.to_string();
+                    match seen_entry.get(&k) {
+                        Some(&first) => { dup_of.insert(i, first); }
+                        None => { seen_entry.insert(k, i); uniq.push(i); }
+                    }
+                }
+                let ok_uniq: std::collections::HashSet<usize> = uniq.par_iter()
+                    .filter(|&&i| self.verify_entry_cached(block_id, &pending_vals[i], "maze_update").is_ok())
+                    .copied().collect();
+                let mut out = ok_uniq.clone();
+                for (i, first) in dup_of {
+                    if ok_uniq.contains(&first) { out.insert(i); }
+                }
+                out
             };
             _stage_ms.push(("valid_catch", _stage.elapsed().as_millis())); _stage = std::time::Instant::now();
             let seq_priors = crate::types::sequence_priors_before_each(
@@ -9732,17 +9822,51 @@ impl ConsensusEngine {
                 let psz = pf.get("new_size").map(value_as_i64).unwrap_or(0);
                 if pm.is_empty() || psz <= 0 { None } else { Some((pm, psz)) }
             }).collect();
-            // P2P-WEDGE-1: pending_quarantine verified
-            // sequentially (8633ms block16627); verdicts are
-            // independent + cached, precompute in parallel,
-            // deterministic by index. snap_att_map is None in
+            // PREP17218-1: deterministic prior per nonce-less
+            // entry, computed once and reused by the loop below
+            // (was recomputed in-loop; proven_update_size is
+            // sealed-history only, parent/seq/proof priors are
+            // frozen this round, so the snapshot is exact).
+            let pend_psz: Vec<Option<i64>> = pending_updates.iter().enumerate().map(|(qi, u)| {
+                if u.caught_at_nonce.is_some() { return None; }
+                let maze_key = u.maze_id.to_ascii_lowercase();
+                Some([
+                    parent_sizes.get(&maze_key).copied(),
+                    seq_priors.get(qi).copied(),
+                    self.db.proven_update_size(&u.maze_id, block_id),
+                    proof_priors.get(&maze_key).copied(),
+                ].into_iter().flatten().max().unwrap_or(MIN_MAZE_SIZE as i64))
+            }).collect();
+            // P2P-WEDGE-1 parallel precompute, PREP17218-1
+            // selection: only entries the quarantine loop will
+            // actually verdict (see quarantine_needs_verdict),
+            // exact duplicates once. snap_att_map is None in
             // producer prep, so cached verdict is exact.
             let _pend_verdicts: std::collections::HashMap<usize, Result<(), String>> = {
                 use rayon::prelude::*;
-                pending_vals.par_iter().enumerate()
-                    .filter(|(i, _)| !valid_catch.contains(i))
-                    .map(|(i, u)| (i, self.verify_entry_cached(block_id, u, "maze_update")))
-                    .collect()
+                let mut uniq: Vec<usize> = Vec::new();
+                let mut seen_entry: HashMap<String, usize> = HashMap::new();
+                let mut dup_of: HashMap<usize, usize> = HashMap::new();
+                for (i, u) in pending_updates.iter().enumerate() {
+                    if !Self::quarantine_needs_verdict(parent_immediate,
+                        u.caught_at_nonce.is_some(),
+                        u.extra.get("mut_epoch").is_some_and(|v| !v.is_null()),
+                        u.new_size, pend_psz[i], valid_catch.contains(&i)) {
+                        continue;
+                    }
+                    let k = pending_vals[i].to_string();
+                    match seen_entry.get(&k) {
+                        Some(&first) => { dup_of.insert(i, first); }
+                        None => { seen_entry.insert(k, i); uniq.push(i); }
+                    }
+                }
+                let mut out: std::collections::HashMap<usize, Result<(), String>> = uniq.par_iter()
+                    .map(|&i| (i, self.verify_entry_cached(block_id, &pending_vals[i], "maze_update")))
+                    .collect();
+                for (i, first) in dup_of {
+                    if let Some(v) = out.get(&first).cloned() { out.insert(i, v); }
+                }
+                out
             };
             for (qi, u) in pending_updates.clone().iter().enumerate() {
                 // IMMEDIATE-MUT producer parity (node.py): pending
@@ -9758,13 +9882,7 @@ impl ConsensusEngine {
                     continue;
                 }
                 if u.caught_at_nonce.is_none() {
-                    let maze_key = u.maze_id.to_ascii_lowercase();
-                    let psz = [
-                        parent_sizes.get(&maze_key).copied(),
-                        seq_priors.get(qi).copied(),
-                        self.db.proven_update_size(&u.maze_id, block_id),
-                        proof_priors.get(&maze_key).copied(),
-                    ].into_iter().flatten().max().unwrap_or(MIN_MAZE_SIZE as i64);
+                    let psz = pend_psz[qi].unwrap_or(MIN_MAZE_SIZE as i64);
                     if u.new_size > psz {
                         // GROWTH-QUARANTINE-1: remember the drop
                         // (maze,new_size) so re-queued copies are
@@ -9875,10 +9993,25 @@ impl ConsensusEngine {
             // negative-cached; att_r71 was 59327ms block16627.
             let _att_verdicts: std::collections::HashMap<usize, Result<(), String>> = {
                 use rayon::prelude::*;
-                att_proofs.par_iter().enumerate()
-                    .filter(|(_, pf)| pf.get("caught_at_nonce").is_some_and(|v| !v.is_null()))
-                    .map(|(i, pf)| (i, self.verify_entry_cached(block_id, pf, "attestation_proof")))
-                    .collect()
+                // PREP17218-1: exact duplicates once (as above).
+                let mut uniq: Vec<usize> = Vec::new();
+                let mut seen_entry: HashMap<String, usize> = HashMap::new();
+                let mut dup_of: HashMap<usize, usize> = HashMap::new();
+                for (i, pf) in att_proofs.iter().enumerate() {
+                    if !pf.get("caught_at_nonce").is_some_and(|v| !v.is_null()) { continue; }
+                    let k = pf.to_string();
+                    match seen_entry.get(&k) {
+                        Some(&first) => { dup_of.insert(i, first); }
+                        None => { seen_entry.insert(k, i); uniq.push(i); }
+                    }
+                }
+                let mut out: std::collections::HashMap<usize, Result<(), String>> = uniq.par_iter()
+                    .map(|&i| (i, self.verify_entry_cached(block_id, &att_proofs[i], "attestation_proof")))
+                    .collect();
+                for (i, first) in dup_of {
+                    if let Some(v) = out.get(&first).cloned() { out.insert(i, v); }
+                }
+                out
             };
             let mut _att_i = 0usize;
             att_proofs.retain(|pf| {
@@ -11923,6 +12056,12 @@ pub struct Database {
     /// mazes; seal/verify candidate loops then hit O(1) instead of
     /// re-parsing up to 500 proofs per candidate under the conn lock.
     proven_scan_cache: RwLock<Option<(u64, String, HashMap<String, i64>)>>,
+    /// PREP17218-1: single-flight for the proven-size scan.
+    /// Parallel nonce-less verifies all missed the cache at a
+    /// new height and each ran the full 500-block json_each
+    /// scan serialised on the conn lock (pending_quarantine
+    /// median 16212ms at heights 17043-17218).
+    proven_scan_lock: Mutex<()>,
 }
 
 /// ISSUE8-1: one `blocks` row as stored, before JSON decode.
@@ -12044,6 +12183,7 @@ impl Database {
             balance_cache: RwLock::new(HashMap::with_capacity(1024)),
             maze_cache: RwLock::new(HashMap::with_capacity(256)),
             proven_scan_cache: RwLock::new(None),
+            proven_scan_lock: Mutex::new(()),
         };
         let _ = db.refresh_tip_cache();
         Ok(db)
@@ -12493,6 +12633,45 @@ impl Database {
         Ok(raw.map(Self::decode_block_row))
     }
 
+    /// PREP17218-1: hash column only, no proof decode. Exact
+    /// same value `get_block_by_id(..)["hash"]` returns (proof
+    /// map never carries the hash column key).
+    pub fn get_block_hash_by_id(&self, block_id: u64) -> Result<Option<String>, String> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare_cached("SELECT hash FROM blocks WHERE id = ?1")
+            .map_err(|e| format!("get_block_hash_by_id prepare failed: {e}"))?;
+        let row = stmt
+            .query_row(params![block_id as i64], |row| row.get::<_, String>(0))
+            .optional()
+            .map_err(|e| format!("get_block_hash_by_id({block_id}) failed: {e}"))?;
+        Ok(row)
+    }
+
+    /// PREP17218-1: build_marker/build from proof JSON only, no
+    /// full proof decode. Text-typed values only, matching
+    /// `Value::as_str` on the decoded block (non-text marker
+    /// falls through to build, then None).
+    pub fn get_block_marker_by_id(&self, block_id: u64) -> Result<Option<String>, String> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT CASE WHEN json_type(proof,'$.build_marker')='text' \
+                 THEN json_extract(proof,'$.build_marker') END, \
+                 CASE WHEN json_type(proof,'$.build')='text' \
+                 THEN json_extract(proof,'$.build') END \
+                 FROM blocks WHERE id = ?1",
+            )
+            .map_err(|e| format!("get_block_marker_by_id prepare failed: {e}"))?;
+        let row = stmt
+            .query_row(params![block_id as i64], |row| {
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .optional()
+            .map_err(|e| format!("get_block_marker_by_id({block_id}) failed: {e}"))?;
+        Ok(row.and_then(|(marker, build)| marker.or(build)))
+    }
+
     /// Python `_proven_update_size`: newest sealed maze_update size
     /// for `maze_id` in blocks with id < `upto_id`, scanning at most
     /// 500 blocks newest-first; within a block, updates reversed.
@@ -12512,6 +12691,22 @@ impl Database {
         // every maze so the other ~149 candidates at seal time are O(1).
         // Keyed by (upto_id, tip_hash); invalidate_caches also clears it,
         // so a reorg/snapshot cannot serve orphaned-branch sizes.
+        let tip_hash = self
+            .cached_tip
+            .read()
+            .as_ref()
+            .map(|(_, h, _)| h.clone())
+            .unwrap_or_default();
+        if let Some((u, t, map)) = &*self.proven_scan_cache.read() {
+            if *u == upto_id && *t == tip_hash {
+                return map.get(maze_id).copied();
+            }
+        }
+        // PREP17218-1: one scan per (upto,tip); waiters recheck
+        // the cache instead of stampeding the conn lock with
+        // duplicate 500-block scans. Tip recomputed after the
+        // wait so the cache key matches the scanned DB state.
+        let _scan_guard = self.proven_scan_lock.lock();
         let tip_hash = self
             .cached_tip
             .read()
@@ -12558,7 +12753,14 @@ impl Database {
             }
         }
         let out = map.get(maze_id).copied();
-        *self.proven_scan_cache.write() = Some((upto_id, tip_hash, map));
+        {
+            // Never clobber a newer height's scan with an older
+            // upto result (concurrent producer/import heights).
+            let mut g = self.proven_scan_cache.write();
+            if g.as_ref().map(|(u, _, _)| *u <= upto_id).unwrap_or(true) {
+                *g = Some((upto_id, tip_hash, map));
+            }
+        }
         out
     }
 
@@ -17871,6 +18073,13 @@ pub struct MazeCache {
     max_entries: usize,
     max_bytes: usize,
     inner: RwLock<CacheInner>,
+    /// PREP17218-1: striped generation locks. Parallel verify
+    /// of entries sharing a maze spec all missed and generated
+    /// the same size^3 maze concurrently; same spec now
+    /// single-flights, distinct specs stay parallel (1/64
+    /// stripe collisions only). Lock order stripe -> inner;
+    /// no path takes inner then stripe.
+    gen_stripes: Vec<std::sync::Mutex<()>>,
 }
 
 impl MazeCache {
@@ -17886,6 +18095,7 @@ impl MazeCache {
                 tick: 0,
                 gc_samples: HashMap::with_capacity(4),
             }),
+            gen_stripes: (0..64).map(|_| std::sync::Mutex::new(())).collect(),
         }
     }
 
@@ -17950,6 +18160,18 @@ impl MazeCache {
         density_ppm: u32,
         turb_ppm: u32,
     ) -> Result<Arc<MazeData>, String> {
+        if let Some(hit) = self.get(seed_hex, size, density_ppm, turb_ppm) {
+            return Ok(hit);
+        }
+        // PREP17218-1 single-flight (see gen_stripes).
+        let stripe = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (seed_hex, size, density_ppm, turb_ppm).hash(&mut h);
+            (h.finish() % 64) as usize
+        };
+        let _gen_guard = self.gen_stripes[stripe].lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = self.get(seed_hex, size, density_ppm, turb_ppm) {
             return Ok(hit);
         }
@@ -40901,6 +41123,97 @@ mod p2p_wedge_tests {
         // differs, must not inherit the reject verdict.
         let other = json!({"id":16627,"hash":"ab".repeat(32),"phash":"cd".repeat(32),"ts":2.0});
         assert!(c.import_reject_cached(&other).is_none());
+    }
+
+    #[test]
+    fn prep17218_quarantine_verdict_selection() {
+        use crate::consensus::ConsensusEngine as CE;
+        // parent-immediate static catch: loop quarantines, no verdict.
+        assert!(!CE::quarantine_needs_verdict(true, true, false, 10, None, false));
+        // caught with mut, not in valid_catch: verdict (failure path).
+        assert!(CE::quarantine_needs_verdict(true, true, true, 10, None, false));
+        assert!(CE::quarantine_needs_verdict(false, true, false, 10, None, false));
+        // valid_catch member: already verified.
+        assert!(!CE::quarantine_needs_verdict(false, true, true, 10, None, true));
+        // nonce-less growth above prior: cheap quarantine, no verdict.
+        assert!(!CE::quarantine_needs_verdict(false, false, false, 17, Some(16), false));
+        // nonce-less at/below prior: verdict still required
+        // (root/verify-prior not proven by cheap prior).
+        assert!(CE::quarantine_needs_verdict(false, false, false, 16, Some(16), false));
+        assert!(CE::quarantine_needs_verdict(false, false, false, 15, Some(16), false));
+        // invalid size: cheap quarantine either nonce class.
+        assert!(!CE::quarantine_needs_verdict(false, false, false, 999, Some(2000), false));
+        assert!(!CE::quarantine_needs_verdict(false, true, true, 999, None, false));
+        assert!(!CE::quarantine_needs_verdict(false, false, false, 4, Some(16), false));
+    }
+
+    #[test]
+    fn prep17218_hash_marker_only_queries() {
+        let db = Database::open_in_memory().unwrap();
+        let mut b = json!({"id": 7, "ts": 1.0, "phash": "00".repeat(32),
+            "miners": [], "reward": 0, "tx_count": 0, "merkle_root": "",
+            "nonce": 0, "difficulty": 1, "version": "v", "challenge": "",
+            "coverage": 1.0, "total_tx_value": 0, "total_fees": 0,
+            "tx_hashes": [], "finalized": true,
+            "build_marker": "mut-goal-parity-immediate", "build": "other",
+            "maze_updates": [{"maze_id": "m", "new_size": 9}]});
+        let h = crate::crypto::calculate_block_hash_value(&b);
+        b.as_object_mut().unwrap().insert("hash".into(), json!(h));
+        db.insert_block(&b).unwrap();
+        assert_eq!(db.get_block_hash_by_id(7).unwrap().as_deref(), Some(h.as_str()));
+        assert_eq!(db.get_block_marker_by_id(7).unwrap().as_deref(),
+            Some("mut-goal-parity-immediate"));
+        assert!(db.get_block_hash_by_id(8).unwrap().is_none());
+        assert!(db.get_block_marker_by_id(8).unwrap().is_none());
+        // Non-text build_marker falls through to text build,
+        // exactly like decoded Value::as_str.
+        let mut b2 = b.clone();
+        b2.as_object_mut().unwrap().insert("id".into(), json!(8));
+        b2.as_object_mut().unwrap().insert("build_marker".into(), json!(123));
+        db.insert_block(&b2).unwrap();
+        assert_eq!(db.get_block_marker_by_id(8).unwrap().as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn prep17218_maze_gen_single_flight() {
+        let cache = Arc::new(MazeCache::new(64));
+        let seed = format!("{:064x}", 4242u32);
+        let handles: Vec<_> = (0..8).map(|_| {
+            let c = Arc::clone(&cache);
+            let sd = seed.clone();
+            std::thread::spawn(move || c.get_or_generate(&sd, 24, 350_000, 100_000).unwrap())
+        }).collect();
+        let mazes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for m in &mazes[1..] {
+            assert!(Arc::ptr_eq(&mazes[0], m), "duplicate generation");
+            assert_eq!(m.root_hex, mazes[0].root_hex);
+        }
+    }
+
+    #[test]
+    fn prep17218_proven_scan_parallel_exact() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        for id in 0..60u64 {
+            let b = json!({"id": id, "ts": 1.0, "phash": "00".repeat(32),
+                "miners": [], "hash": format!("{id:064x}"), "reward": 0,
+                "tx_count": 0, "merkle_root": "", "nonce": 0, "difficulty": 1,
+                "version": "v", "challenge": "", "coverage": 1.0,
+                "total_tx_value": 0, "total_fees": 0, "tx_hashes": [],
+                "finalized": true,
+                "maze_updates": [{"maze_id": "mzA", "miner_id": "PC_A",
+                    "new_size": 6 + (id % 10)}]});
+            db.insert_block(&b).unwrap();
+        }
+        // Newest below 60 is id59 -> size 6+9=15 for every caller.
+        let handles: Vec<_> = (0..16).map(|_| {
+            let d = Arc::clone(&db);
+            std::thread::spawn(move || d.proven_update_size("mzA", 60))
+        }).collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), Some(15));
+        }
+        assert_eq!(db.proven_update_size("mzMissing", 60), None);
+        assert_eq!(db.proven_update_size("mzA", 1), Some(6));
     }
 
     #[test]
