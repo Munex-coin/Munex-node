@@ -41535,6 +41535,23 @@ class MicroCoreNode:
         _cache = getattr(self, "_proven_scan_cache", None)
         if _cache is not None and _cache[0] == _upto and _cache[1] == _tip:
             return _cache[2].get(_mid)
+        # PREP17218-1: single-flight the 500-block scan (Rust
+        # proven_scan_lock parity). Concurrent producer/import
+        # verifies at a new height all missed the cache and each
+        # ran the full scan; waiters now recheck the cache.
+        # No await between lock lookup/creation, so lazy init is
+        # race-free on the event loop. Exact same result.
+        _lock = getattr(self, "_proven_scan_lock", None)
+        if _lock is None:
+            _lock = self._proven_scan_lock = asyncio.Lock()
+        async with _lock:
+            return await self._proven_update_size_scan(_mid, _upto)
+
+    async def _proven_update_size_scan(self, _mid, _upto):
+        _tip = str(getattr(self, "last_hash", "") or "")
+        _cache = getattr(self, "_proven_scan_cache", None)
+        if _cache is not None and _cache[0] == _upto and _cache[1] == _tip:
+            return _cache[2].get(_mid)
         try:
             if self.db.db_type == "sqlite":
                 _rows = await self.db.fetch(
@@ -41567,7 +41584,10 @@ class MicroCoreNode:
                 _sz = _valid_maze_size(_u.get("new_size"))
                 if _sz is not None:
                     _map[_um] = _sz
-        self._proven_scan_cache = (_upto, _tip, _map)
+        # PREP17218-1: never clobber a newer height's scan.
+        _existing = getattr(self, "_proven_scan_cache", None)
+        if _existing is None or _existing[0] <= _upto:
+            self._proven_scan_cache = (_upto, _tip, _map)
         return _map.get(_mid)
 
     @staticmethod
@@ -41693,8 +41713,11 @@ class MicroCoreNode:
                 if _found is not None:
                     break
         if _found is not None:
+            # PREP17218-1: evict oldest quarter, not clear-all
+            # (clear-all forced 2000-block LIKE re-walks).
             if len(_cache) > 512:
-                _cache.clear()
+                for _old_k in list(_cache.keys())[:len(_cache) // 4]:
+                    _cache.pop(_old_k, None)
             _cache[_ckey] = _found
         return _found
 
@@ -43378,6 +43401,14 @@ class MicroCoreNode:
             if not _pseed or _pdir not in self.consensus.DIRS \
                     or len(_ppos) != 3 or len(_pgoal) != 3:
                 return (False, True)
+            # PREP17218-1: cheap bounds/step before maze-root
+            # generation (same predicates, bool verdict only).
+            _px, _py, _pz = (int(v) for v in _ppos)
+            if not (0 <= _px < _psz and 0 <= _py < _psz and 0 <= _pz < _psz):
+                return (False, True)
+            _dx, _dy, _dz = self.consensus.DIRS[_pdir]
+            if (_px + _dx, _py + _dy, _pz + _dz) != tuple(int(v) for v in _pgoal):
+                return (False, True)
             _actual_root = await self._maze_root_cached(
                 _seed, _sz, update.get("new_density", 0),
                 update.get("turbulenceppm", 0))
@@ -43391,12 +43422,6 @@ class MicroCoreNode:
                     update.get("parent_mazeroot", ""),
                     _cacheable_out=_par_cacheable):
                 return (False, not _par_cacheable)
-            _px, _py, _pz = (int(v) for v in _ppos)
-            if not (0 <= _px < _psz and 0 <= _py < _psz and 0 <= _pz < _psz):
-                return (False, True)
-            _dx, _dy, _dz = self.consensus.DIRS[_pdir]
-            if (_px + _dx, _py + _dy, _pz + _dz) != tuple(int(v) for v in _pgoal):
-                return (False, True)
             _mut_cacheable = []
             _mut_ok = await self.consensus._mut_check_catch_record(
                 update, block_id=int((block or {}).get("id", 0) or 0),
