@@ -91,6 +91,7 @@
 //! chrono = { version = "0.4", features = ["serde"] }
 //! reqwest = { version = "0.13", features = ["json"] }
 //! flate2 = "1.1"
+//! zstd = "0.13"
 //! tracing = "0.1"
 //! tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 //! num_cpus = "1.16"
@@ -10143,6 +10144,11 @@ impl ConsensusEngine {
         };
         _stage_ms.push(("final_entries", _stage.elapsed().as_millis())); _stage = std::time::Instant::now();
         let maze_state: Vec<Value> = final_maze_entries.clone();
+        // Signed reward-wallet override: every producer credit /
+        // state-root snapshot / block reward_wallet / staged
+        // winner_wallet uses the effective wallet. Followers already
+        // credit block.reward_wallet, so verify is unchanged.
+        let effective_reward_wallet = winner_miner.effective_reward_wallet().to_string();
         let has_complex_seal_txs = txs.iter().any(|tx| {
             let t = tx.get("tx_type").and_then(Value::as_str).unwrap_or("send");
             !matches!(t, "send" | "burn")
@@ -10163,7 +10169,7 @@ impl ConsensusEngine {
                     Some(&mut txs),
                 ) {
                     dry_fees = f;
-                    let rw = &winner_miner.wallet;
+                    let rw = &effective_reward_wallet;
                     let rw_l = rw.to_ascii_lowercase();
                     let rew = base_reward.saturating_add(dry_fees) as i64;
                     if !rw.is_empty() && rew > 0 {
@@ -10247,7 +10253,7 @@ impl ConsensusEngine {
                     s.insert(mk, e.clone());
                 }
             }
-            let w_key = format!("bal:{}", winner_miner.wallet.to_ascii_lowercase());
+            let w_key = format!("bal:{}", effective_reward_wallet.to_ascii_lowercase());
             let w_bal = s.get(&w_key).map(value_as_i64).unwrap_or(0);
             s.insert(w_key, Value::from(w_bal.saturating_add(total_reward as i64)));
             s
@@ -10324,7 +10330,7 @@ impl ConsensusEngine {
             "miners": [winner_miner.miner_id],
             "winner": winner_miner.miner_id,
             "producer_pub": winner_pub,
-            "reward_wallet": winner_miner.wallet,
+            "reward_wallet": effective_reward_wallet,
             "reward": total_reward,
             "tx_count": tx_hashes.len(),
             "merkle_root": merkle_root,
@@ -10405,7 +10411,7 @@ impl ConsensusEngine {
             block_id,
             prev_hash,
             winner_miner_id: winner_miner.miner_id,
-            winner_wallet: winner_miner.wallet,
+            winner_wallet: effective_reward_wallet,
             winner_pub,
             maze_id: winner_cand.maze_id.clone(),
             unsigned_block: unsigned,
@@ -11248,6 +11254,29 @@ pub fn verify_miner_register_sig(
     verify_signature(pub_hex, &msg, sig_hex)
 }
 
+/// Signed reward-wallet override (pool mining): the miner identity key
+/// authorises crediting block rewards to `reward_wallet` instead of the
+/// identity `wallet`. Message is exactly
+/// `MCXREWARD|{miner_id}|{wallet.lower()}|{reward_wallet.lower()}|{timestamp}`
+/// with the registration timestamp.
+pub fn verify_reward_wallet_sig(
+    pub_hex: &str,
+    miner_id: &str,
+    wallet: &str,
+    reward_wallet: &str,
+    timestamp: i64,
+    sig_hex: &str,
+) -> bool {
+    let msg = format!(
+        "MCXREWARD|{}|{}|{}|{}",
+        miner_id,
+        wallet.to_ascii_lowercase(),
+        reward_wallet.to_ascii_lowercase(),
+        timestamp
+    );
+    verify_signature(pub_hex, &msg, sig_hex)
+}
+
 // --- Wallet Encryption (PBKDF2-HMAC-SHA256 + AES-256-GCM) -----------------
 
 pub const WALLET_PBKDF2_ITERATIONS: u32 = 100_000;
@@ -11756,7 +11785,8 @@ CREATE TABLE IF NOT EXISTS miners (
     ip_address TEXT DEFAULT '', node_id TEXT DEFAULT '', version TEXT DEFAULT '',
     active INTEGER DEFAULT 1, confirmed_balance INTEGER DEFAULT 0,
     password_hash TEXT DEFAULT '', private_key_encrypted TEXT DEFAULT '',
-    gas_collected INTEGER DEFAULT 0, maze_wins INTEGER DEFAULT 0, block_signing_pub TEXT
+    gas_collected INTEGER DEFAULT 0, maze_wins INTEGER DEFAULT 0, block_signing_pub TEXT,
+    reward_wallet TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_miners_wallet ON miners(wallet);
 CREATE INDEX IF NOT EXISTS idx_miners_active ON miners(active);
@@ -12164,6 +12194,7 @@ impl Database {
         // Safe column migrations when opening an existing microcore.db
         Self::ensure_column(&conn, "blocks", "proof", "TEXT DEFAULT '{}'")?;
         Self::ensure_column(&conn, "miners", "block_signing_pub", "TEXT")?;
+        Self::ensure_column(&conn, "miners", "reward_wallet", "TEXT")?;
         Self::ensure_column(&conn, "minermazes", "knowledge", "INTEGER NOT NULL DEFAULT 0")?;
         Self::ensure_column(&conn, "minermazes", "lastknowledgeheight", "BIGINT NOT NULL DEFAULT 0")?;
         Self::ensure_column(&conn, "minermazes", "ghostx", "INTEGER")?;
@@ -13463,6 +13494,9 @@ impl Database {
             gas_collected: row.get::<_, Option<i64>>("gas_collected")?.unwrap_or(0),
             maze_wins: row.get::<_, Option<i64>>("maze_wins")?.unwrap_or(0),
             block_signing_pub: row.get::<_, Option<String>>("block_signing_pub")?,
+            reward_wallet: row
+                .get::<_, Option<String>>("reward_wallet")?
+                .filter(|v| !v.trim().is_empty()),
         })
     }
 
@@ -13473,8 +13507,8 @@ impl Database {
              (miner_id,wallet,pub,rewards,blocks,slashes,uptime,today_uptime,type,liquidity,fees,
               last_ping,banned_until,created_at,last_block,consecutive_misses,total_uptime,
               ip_address,node_id,version,active,confirmed_balance,password_hash,
-              private_key_encrypted,gas_collected,maze_wins,block_signing_pub)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",
+              private_key_encrypted,gas_collected,maze_wins,block_signing_pub,reward_wallet)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)",
             params![
                 m.miner_id,
                 m.wallet,
@@ -13502,7 +13536,8 @@ impl Database {
                 m.private_key_encrypted,
                 m.gas_collected,
                 m.maze_wins,
-                m.block_signing_pub.as_deref().unwrap_or("")
+                m.block_signing_pub.as_deref().unwrap_or(""),
+                m.reward_wallet.as_deref().unwrap_or("")
             ],
         )
         .map_err(|e| format!("upsert_miner failed: {e}"))?;
@@ -20759,7 +20794,8 @@ use crate::types::{
     GENESIS_NODE_P2P_PORT, HEARTBEAT_INTERVAL_SEC, MAZE_REG_REGOSSIP_SEC, MEDIAN_WINDOW_BLOCKS,
     MIN_MAZE_SIZE, MSG_BAN, MSG_BLOCKS, MSG_CHECKPOINT, MSG_GET_BLOCKS, MSG_GET_CHECKPOINT,
     MSG_GET_PEERS, MSG_GET_SNAPSHOT, MSG_GET_STATUS, MSG_MAZE_REG, MSG_NEW_BLOCK, MSG_NEW_MOVE,
-    MSG_NEW_TX, MSG_PEERS, MSG_PING, MSG_PONG, MSG_SIGN_REQ, MSG_SIGN_RESP, MSG_SLASH,
+    MSG_BLOCKS_ZSTD, MSG_NEW_BLOCK_ZSTD, MSG_NEW_TX, MSG_PEERS, MSG_PING, MSG_PONG,
+    MSG_SIGN_REQ, MSG_SIGN_RESP, MSG_SLASH,
     MSG_SNAPSHOT, MSG_STATUS, MSG_UNBAN, P2P_MAGIC, P2P_MAX_MESSAGE_BYTES, PEER_ALIVE_WINDOW,
     SNAP_HIST_CHUNK_SIZE, SNAP_HIST_DEADLINE_CAP_SEC, SNAPSHOT_RETRY_COOLDOWN,
     SNAPSHOT_SYNC_THRESHOLD, SNAPSHOT_WINDOW, SYNC_BATCH_BLOCKS, SYNC_INTERVAL_SEC, VERSION,
@@ -20816,6 +20852,118 @@ fn unix_now_f64() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+// ISSUE12: optional per-peer Zstandard P2P compression. Only
+// MSG_BLOCKS / MSG_NEW_BLOCK, only to peers whose hello advertised
+// "codecs":["zstd1"], payload = 4-byte BE original_len + one zstd
+// frame (level 1). Legacy peers never receive compressed frames;
+// marker/VERSION/consensus/miner protocol unchanged.
+const ZSTD_MIN_PAYLOAD: usize = 65_536;
+const ZSTD_LEVEL: i32 = 1;
+const ZSTD_MAX_RATIO: usize = 100;
+const ZSTD_WINDOW_LOG_MAX: u32 = 23; // 8 MiB decoder window cap
+
+pub(crate) fn zstd_opcode(msg_type: u8) -> Option<u8> {
+    match msg_type {
+        MSG_BLOCKS => Some(MSG_BLOCKS_ZSTD),
+        MSG_NEW_BLOCK => Some(MSG_NEW_BLOCK_ZSTD),
+        _ => None,
+    }
+}
+
+pub(crate) fn zstd_base_type(msg_type: u8) -> Option<u8> {
+    match msg_type {
+        MSG_BLOCKS_ZSTD => Some(MSG_BLOCKS),
+        MSG_NEW_BLOCK_ZSTD => Some(MSG_NEW_BLOCK),
+        _ => None,
+    }
+}
+
+/// True only for hello "codecs": array of <=8 strings containing
+/// exactly "zstd1". Absent/malformed/unknown -> legacy (false).
+pub(crate) fn hello_zstd_codec(hello: &Value) -> bool {
+    let Some(codecs) = hello.get("codecs").and_then(Value::as_array) else {
+        return false;
+    };
+    codecs.len() <= 8
+        && codecs.iter().all(Value::is_string)
+        && codecs.iter().any(|c| c.as_str() == Some("zstd1"))
+}
+
+/// Send-compressed decision. compressed_total_len includes the
+/// 4-byte header. The ratio arm mirrors the receiver bound
+/// (original <= frame_len * 100): without it a >100:1 payload
+/// would be sent compressed, dropped by the receiver, and earn
+/// the sender reputation drops -- send those raw instead.
+pub(crate) fn zstd_worthwhile(payload_len: usize, compressed_total_len: usize) -> bool {
+    payload_len >= ZSTD_MIN_PAYLOAD
+        && (compressed_total_len as u128) * 100 < (payload_len as u128) * 95
+        && payload_len
+            <= compressed_total_len
+                .saturating_sub(4)
+                .saturating_mul(ZSTD_MAX_RATIO)
+}
+
+/// Compress for the wire, or None to send raw (below threshold,
+/// <5% saving, or encoder failure).
+pub(crate) fn zstd_compress_payload(payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.len() < ZSTD_MIN_PAYLOAD {
+        return None;
+    }
+    let declared = u32::try_from(payload.len()).ok()?;
+    let frame = zstd::bulk::compress(payload, ZSTD_LEVEL).ok()?;
+    if !zstd_worthwhile(payload.len(), frame.len() + 4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(4 + frame.len());
+    out.extend_from_slice(&declared.to_be_bytes());
+    out.extend_from_slice(&frame);
+    Some(out)
+}
+
+/// Bounded decompress of an authenticated payload. Rejects short/
+/// oversize/ratio-bomb headers before decoding, streams with a
+/// declared+1 hard cap, requires exact output length and no
+/// trailing bytes after the single frame.
+pub(crate) fn zstd_decompress_payload(payload: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    if payload.len() < 5 {
+        return Err("zstd payload too short".to_string());
+    }
+    let declared = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    let frame = &payload[4..];
+    if declared == 0 || declared > P2P_MAX_MESSAGE_BYTES {
+        return Err(format!("zstd declared len {declared} out of bounds"));
+    }
+    if frame.len() > P2P_MAX_MESSAGE_BYTES {
+        return Err("zstd compressed len over cap".to_string());
+    }
+    if declared > frame.len().saturating_mul(ZSTD_MAX_RATIO) {
+        return Err("zstd ratio over cap".to_string());
+    }
+    let mut decoder = zstd::stream::Decoder::with_buffer(frame)
+        .map_err(|e| format!("zstd decoder init failed: {e}"))?
+        .single_frame();
+    decoder
+        .window_log_max(ZSTD_WINDOW_LOG_MAX)
+        .map_err(|e| format!("zstd window cap failed: {e}"))?;
+    let mut out = Vec::new();
+    decoder
+        .by_ref()
+        .take(declared as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("zstd decompress failed: {e}"))?;
+    if out.len() != declared {
+        return Err(format!(
+            "zstd output len {} != declared {declared}",
+            out.len()
+        ));
+    }
+    if !decoder.finish().is_empty() {
+        return Err("zstd trailing bytes after frame".to_string());
+    }
+    Ok(out)
 }
 
 // --- Shared Health Tracker -------------------------------------------------
@@ -21465,8 +21613,9 @@ impl PrioritySendQueue {
     #[inline]
     pub fn msg_priority(msg_type: u8) -> u8 {
         match msg_type {
-            MSG_BLOCKS | MSG_NEW_BLOCK | MSG_CHECKPOINT | MSG_GET_CHECKPOINT | MSG_SNAPSHOT
-            | MSG_MAZE_REG | MSG_SIGN_REQ | MSG_SIGN_RESP => 0,
+            MSG_BLOCKS | MSG_NEW_BLOCK | MSG_BLOCKS_ZSTD | MSG_NEW_BLOCK_ZSTD
+            | MSG_CHECKPOINT | MSG_GET_CHECKPOINT | MSG_SNAPSHOT | MSG_MAZE_REG
+            | MSG_SIGN_REQ | MSG_SIGN_RESP => 0,
             MSG_PING | MSG_PONG | MSG_STATUS | MSG_GET_STATUS | MSG_GET_SNAPSHOT => 1,
             MSG_NEW_TX | MSG_GET_BLOCKS => 2,
             _ => 3,
@@ -21705,6 +21854,7 @@ pub struct HandshakeOutcome {
     pub encryptor: PeerEncryptor,
     pub decryptor: PeerDecryptor,
     pub learned_genesis: Option<GenesisData>,
+    pub zstd_codec: bool,
 }
 
 /// Exact byte-for-byte `MCX1` P2P handshake over any `AsyncRead + AsyncWrite`
@@ -21795,6 +21945,7 @@ where
         "p2p_port": my_p2p_port,
         "genesis_hash": local_genesis_hash,
         "fork_id": fork_id,
+        "codecs": ["zstd1"],
     });
     if let Some(obj) = hello.as_object_mut() {
         if local_genesis_hash.is_empty() {
@@ -21966,6 +22117,7 @@ where
         encryptor,
         decryptor,
         learned_genesis,
+        zstd_codec: hello_zstd_codec(&remote_hello),
     })
 }
 
@@ -21987,6 +22139,7 @@ pub struct PeerHandle {
     pub score: Mutex<i32>,
     pub banned: AtomicBool,
     pub send_queue: Arc<PrioritySendQueue>,
+    pub zstd_codec: bool,
 }
 
 impl PeerHandle {
@@ -22272,6 +22425,7 @@ pub struct P2pManager {
     // overlapping GET_BLOCKS + snapshot-every-block loops).
     serve_rate: Mutex<HashMap<String, (f64, u32, u32)>>,
     process_sem: Arc<Semaphore>, // MEMLEAK-1: bound in-flight handlers
+    zstd_decompress_sem: Arc<Semaphore>, // ISSUE12: max 4 concurrent decompressions
     seen_regs: Mutex<HashSet<String>>,
     dht: RwLock<Option<Arc<crate::dht::DhtServer>>>,
 
@@ -22362,6 +22516,7 @@ impl P2pManager {
             foreign_miners: RwLock::new(HashMap::new()),
             serve_rate: Mutex::new(HashMap::new()),
             process_sem: Arc::new(Semaphore::new(128)),
+            zstd_decompress_sem: Arc::new(Semaphore::new(4)),
             seen_regs: Mutex::new(HashSet::new()),
             dht: RwLock::new(None),
             future_blocks: Mutex::new(BTreeMap::new()),
@@ -23087,7 +23242,11 @@ impl P2pManager {
             score: Mutex::new(0),
             banned: AtomicBool::new(false),
             send_queue: Arc::new(PrioritySendQueue::new()),
+            zstd_codec: outcome.zstd_codec,
         });
+        if peer.zstd_codec {
+            info!("[P2P] zstd1 codec negotiated with {}", peer.address);
+        }
 
         let (peer_ip, _) = parse_host_port(&addr_str, self.config.node.p2p_port);
         let is_bootstrap = self.is_bootstrap_ip(&peer_ip);
@@ -23293,6 +23452,57 @@ impl P2pManager {
                 .fetch_add(plaintext.len() as u64, Ordering::Relaxed);
             peer.touch();
 
+            // ISSUE12: decompress only after AES-GCM authentication,
+            // only if this peer negotiated zstd1, off the async loop
+            // under a global 4-permit semaphore. The reader is
+            // sequential per peer, so one peer holds at most one
+            // permit and a flood backpressures its own socket.
+            // Success rewrites to the base type, so existing
+            // dispatch/rate-limit/score handling applies unchanged.
+            let (msg_type, data) = match zstd_base_type(msg_type) {
+                None => (msg_type, data),
+                Some(base) => {
+                    if !peer.zstd_codec {
+                        warn!(
+                            "[P2P] Unnegotiated zstd frame type {msg_type:#04x} from {}; dropping",
+                            peer.address
+                        );
+                        self.adjust_peer_score(&peer, -2);
+                        continue;
+                    }
+                    let permit = match Arc::clone(&self.zstd_decompress_sem)
+                        .acquire_owned()
+                        .await
+                    {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    };
+                    let res = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        zstd_decompress_payload(&data)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(decompressed)) => (base, decompressed),
+                        Ok(Err(e)) => {
+                            warn!(
+                                "[P2P] zstd decompress failed from {}: {e}; dropping",
+                                peer.address
+                            );
+                            self.adjust_peer_score(&peer, -2);
+                            continue;
+                        }
+                        Err(e) => {
+                            warn!(
+                                "[P2P] zstd decompress task failed for {}: {e}; dropping",
+                                peer.address
+                            );
+                            continue;
+                        }
+                    }
+                }
+            };
+
             // Dispatch concurrently so heavy block/snapshot verify
             // never head-of-line blocks the reader, but bounded:
             // MEMLEAK-1 unbounded spawn per frame piled tasks each
@@ -23343,6 +23553,17 @@ impl P2pManager {
     pub fn send_message(&self, peer: &PeerHandle, msg_type: u8, payload: Vec<u8>) -> bool {
         if peer.banned.load(Ordering::Acquire) {
             return false;
+        }
+        // ISSUE12: sync enqueue path, so compress inline. Bounded:
+        // only MSG_BLOCKS (frame-budgeted ~3.8MB) / MSG_NEW_BLOCK
+        // (one block) at level 1, ~1ms/MB measured release; failure
+        // or <5% saving falls back to raw.
+        if peer.zstd_codec {
+            if let Some(zop) = zstd_opcode(msg_type) {
+                if let Some(compressed) = zstd_compress_payload(&payload) {
+                    return peer.send_queue.enqueue(zop, compressed);
+                }
+            }
         }
         peer.send_queue.enqueue(msg_type, payload)
     }
@@ -23428,11 +23649,25 @@ impl P2pManager {
             list.shuffle(&mut rng);
             list.truncate(fanout);
         }
+        // ISSUE12: compress once for the selected fanout; capable
+        // peers share the compressed Arc, others the raw Arc.
+        let zop = zstd_opcode(msg_type);
+        let compressed: Option<Arc<[u8]>> = match zop {
+            Some(_) if list.iter().any(|p| p.zstd_codec) => {
+                zstd_compress_payload(&payload)
+                    .map(|c| Arc::from(c.into_boxed_slice()))
+            }
+            _ => None,
+        };
         let payload: Arc<[u8]> = Arc::from(payload.into_boxed_slice());
         let mut delivered = 0usize;
         for p in list {
+            let (wire_type, wire_payload) = match (&compressed, zop, p.zstd_codec) {
+                (Some(c), Some(z), true) => (z, Arc::clone(c)),
+                _ => (msg_type, Arc::clone(&payload)),
+            };
             if !p.banned.load(Ordering::Acquire)
-                && p.send_queue.enqueue_arc(msg_type, Arc::clone(&payload), false) {
+                && p.send_queue.enqueue_arc(wire_type, wire_payload, false) {
                 delivered += 1;
             }
         }
@@ -25742,6 +25977,7 @@ impl P2pManager {
             gas_collected: 0,
             maze_wins: 0,
             block_signing_pub: Some(bsp.to_string()),
+            reward_wallet: None,
         });
         mrow.node_id = host_id.to_string();
         mrow.block_signing_pub = Some(bsp.to_string());
@@ -26374,7 +26610,7 @@ CREATE TABLE IF NOT EXISTS miners (
     ip_address TEXT DEFAULT '', node_id TEXT DEFAULT '', version TEXT DEFAULT '',
     active INTEGER DEFAULT 1, confirmed_balance BIGINT DEFAULT 0, password_hash TEXT DEFAULT '',
     private_key_encrypted TEXT DEFAULT '', gas_collected BIGINT DEFAULT 0, maze_wins INTEGER DEFAULT 0,
-    block_signing_pub TEXT
+    block_signing_pub TEXT, reward_wallet TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_miners_wallet ON miners(wallet);
 CREATE INDEX IF NOT EXISTS idx_miners_active ON miners(active);
@@ -32221,6 +32457,8 @@ pub const MSG_SNAPSHOT: u8 = 0x13;
 pub const MSG_MAZE_REG: u8 = 0x14;
 pub const MSG_SIGN_REQ: u8 = 0x15;
 pub const MSG_SIGN_RESP: u8 = 0x16;
+pub const MSG_BLOCKS_ZSTD: u8 = 0x17;
+pub const MSG_NEW_BLOCK_ZSTD: u8 = 0x18;
 
 // --- Consensus, Economics, Maze & Gas Constants ---------------------------
 
@@ -33816,6 +34054,10 @@ pub struct MinerRow {
     pub maze_wins: i64,
     #[serde(default)]
     pub block_signing_pub: Option<String>,
+    /// Signed reward-wallet override (pool mining); None/empty = rewards
+    /// credit `wallet`. Old rows/snapshots default to None.
+    #[serde(default)]
+    pub reward_wallet: Option<String>,
 }
 
 fn default_web() -> String {
@@ -33830,6 +34072,15 @@ impl MinerRow {
         match &self.block_signing_pub {
             Some(s) if !s.is_empty() => s.as_str(),
             _ => self.pub_key.as_str(),
+        }
+    }
+
+    /// Wallet block rewards credit: the signed override when set,
+    /// otherwise the identity wallet.
+    pub fn effective_reward_wallet(&self) -> &str {
+        match &self.reward_wallet {
+            Some(s) if !s.trim().is_empty() => s.trim(),
+            _ => self.wallet.as_str(),
         }
     }
 }
@@ -36414,7 +36665,7 @@ use crate::consensus::{
 };
 use crate::crypto::{
     constant_time_eq, hash_tx, pubkey_to_address, sha256, verify_miner_register_sig,
-    verify_takeover_sig, CachedVerifyingKey, MoveAuthTemplate,
+    verify_reward_wallet_sig, verify_takeover_sig, CachedVerifyingKey, MoveAuthTemplate,
 };
 use crate::db::Database;
 use crate::mempool::{
@@ -37162,6 +37413,7 @@ struct PendingReg {
     miner_type: String,
     effective_maze_id: String,
     effective_bsp: Option<String>,
+    reward_wallet: Option<String>,
     existing: Option<MinerRow>,
     ctm_compact_in: bool,
     ctm_binary_in: bool,
@@ -37676,6 +37928,18 @@ async fn handle_miner_ws(
                     .unwrap_or("")
                     .trim()
                     .to_string();
+                let reward_wallet_in = val
+                    .get("reward_wallet")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let reward_signature = val
+                    .get("reward_signature")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
 
                 if miner_id.is_empty() || pub_key.is_empty() {
                     send_val(
@@ -37744,6 +38008,41 @@ async fn handle_miner_ws(
                     );
                     continue;
                 }
+
+                // Signed reward-wallet override: empty clears / means no
+                // override (no signature needed); a non-empty value must
+                // be a 0x address authorised by the identity key over
+                // MCXREWARD|{miner_id}|{wallet.lower()}|{reward.lower()}|{ts}.
+                let reward_wallet_opt: Option<String> = if reward_wallet_in.is_empty() {
+                    None
+                } else {
+                    let rw_lower = reward_wallet_in.to_ascii_lowercase();
+                    let hex_part = rw_lower.strip_prefix("0x").unwrap_or("");
+                    if hex_part.len() != 40 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        send_val(
+                            &out_tx,
+                            &json!({"type": "registration_failed", "error": "Invalid reward_wallet format"}),
+                        );
+                        continue;
+                    }
+                    if reward_signature.is_empty()
+                        || !verify_reward_wallet_sig(
+                            &pub_key,
+                            &miner_id,
+                            &wallet,
+                            &rw_lower,
+                            ts,
+                            &reward_signature,
+                        )
+                    {
+                        send_val(
+                            &out_tx,
+                            &json!({"type": "registration_failed", "error": "Invalid reward_wallet signature"}),
+                        );
+                        continue;
+                    }
+                    Some(rw_lower)
+                };
 
                 // Check existing miner ownership / ban / R24 dual-key takeover.
                 let existing = state.db.get_miner(&miner_id).ok().flatten();
@@ -37829,6 +38128,7 @@ async fn handle_miner_ws(
                         miner_type: miner_type.clone(),
                         effective_maze_id: effective_maze_id.clone(),
                         effective_bsp: effective_bsp.clone(),
+                        reward_wallet: reward_wallet_opt.clone(),
                         existing: existing.clone(),
                         ctm_compact_in: val.get("ctm_compact").and_then(Value::as_bool).unwrap_or(false),
                         ctm_binary_in: val.get("ctm_binary").and_then(Value::as_bool).unwrap_or(false),
@@ -37873,6 +38173,7 @@ async fn handle_miner_ws(
                         gas_collected: existing.as_ref().map(|e| e.gas_collected).unwrap_or(0),
                         maze_wins: existing.as_ref().map(|e| e.maze_wins).unwrap_or(0),
                         block_signing_pub: effective_bsp,
+                        reward_wallet: reward_wallet_opt.clone(),
                     };
 
                     // Duplicate/maze-owner recheck at completion
@@ -37946,6 +38247,7 @@ async fn handle_miner_ws(
                         "type": "registered",
                         "miner_id": miner_id,
                         "wallet": wallet,
+                        "reward_wallet": reward_wallet_opt.as_deref().unwrap_or(&wallet),
                         "maze_id": maze.maze_id,
                         "height": height,
                         "block_id": height,
@@ -38040,6 +38342,7 @@ async fn handle_miner_ws(
                 let miner_type = pend.miner_type.clone();
                 let effective_maze_id = pend.effective_maze_id.clone();
                 let effective_bsp = pend.effective_bsp.clone();
+                let reward_wallet_opt = pend.reward_wallet.clone();
                 let existing = pend.existing.clone();
                 let ctm_compact_in = pend.ctm_compact_in;
                 let ctm_binary_in = pend.ctm_binary_in;
@@ -38072,6 +38375,7 @@ async fn handle_miner_ws(
                     gas_collected: existing.as_ref().map(|e| e.gas_collected).unwrap_or(0),
                     maze_wins: existing.as_ref().map(|e| e.maze_wins).unwrap_or(0),
                     block_signing_pub: effective_bsp,
+                    reward_wallet: reward_wallet_opt.clone(),
                 };
 
                 if let Err(e) = state.db.upsert_miner(&row) {
@@ -38126,6 +38430,7 @@ async fn handle_miner_ws(
                     "type": "registered",
                     "miner_id": miner_id,
                     "wallet": wallet,
+                    "reward_wallet": reward_wallet_opt.as_deref().unwrap_or(&wallet),
                     "maze_id": maze.maze_id,
                     "height": height,
                     "block_id": height,
@@ -41226,5 +41531,174 @@ mod p2p_wedge_tests {
             .map(|i| i.to_string()).collect();
         ConsensusEngine::wedge_evict_quarter_set(&mut s);
         assert_eq!(s.len(), 15000);
+    }
+}
+
+#[cfg(test)]
+mod issue12_tests {
+    use crate::p2p::{
+        hello_zstd_codec, zstd_base_type, zstd_compress_payload, zstd_decompress_payload,
+        zstd_opcode, zstd_worthwhile,
+    };
+    use crate::types::{
+        MSG_BLOCKS, MSG_BLOCKS_ZSTD, MSG_NEW_BLOCK, MSG_NEW_BLOCK_ZSTD, MSG_NEW_TX,
+        MSG_SNAPSHOT, P2P_MAX_MESSAGE_BYTES,
+    };
+    use serde_json::json;
+
+    fn compressible(n: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(n);
+        let mut i = 0u64;
+        while v.len() < n {
+            v.extend_from_slice(
+                format!("{{\"id\":{i},\"hash\":\"{:064x}\",\"size\":12}},", i * 7).as_bytes(),
+            );
+            i += 1;
+        }
+        v.truncate(n);
+        v
+    }
+
+    fn incompressible(n: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(n);
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        while v.len() < n {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            v.extend_from_slice(&x.to_be_bytes());
+        }
+        v.truncate(n);
+        v
+    }
+
+    #[test]
+    fn issue12_opcode_mapping_only_blocks_types() {
+        assert_eq!(zstd_opcode(MSG_BLOCKS), Some(MSG_BLOCKS_ZSTD));
+        assert_eq!(zstd_opcode(MSG_NEW_BLOCK), Some(MSG_NEW_BLOCK_ZSTD));
+        assert_eq!(MSG_BLOCKS_ZSTD, 0x17);
+        assert_eq!(MSG_NEW_BLOCK_ZSTD, 0x18);
+        for t in [MSG_NEW_TX, MSG_SNAPSHOT, MSG_BLOCKS_ZSTD, MSG_NEW_BLOCK_ZSTD, 0, 0xff] {
+            assert_eq!(zstd_opcode(t), None, "type {t:#x} must never compress");
+        }
+        assert_eq!(zstd_base_type(MSG_BLOCKS_ZSTD), Some(MSG_BLOCKS));
+        assert_eq!(zstd_base_type(MSG_NEW_BLOCK_ZSTD), Some(MSG_NEW_BLOCK));
+        assert_eq!(zstd_base_type(MSG_BLOCKS), None);
+    }
+
+    #[test]
+    fn issue12_roundtrip_byte_identical() {
+        let data = compressible(300_000);
+        let wire = zstd_compress_payload(&data).expect("compressible payload compresses");
+        assert_eq!(
+            u32::from_be_bytes([wire[0], wire[1], wire[2], wire[3]]) as usize,
+            data.len()
+        );
+        assert!(wire.len() < data.len());
+        assert_eq!(zstd_decompress_payload(&wire).unwrap(), data);
+    }
+
+    #[test]
+    fn issue12_threshold_and_saving_decision() {
+        assert!(zstd_compress_payload(&compressible(65_535)).is_none());
+        assert!(zstd_compress_payload(&compressible(65_536)).is_some());
+        // Incompressible: no >=5% saving -> raw.
+        assert!(zstd_compress_payload(&incompressible(200_000)).is_none());
+        // Worthwhile boundaries: total*100 < payload*95, strict.
+        assert!(!zstd_worthwhile(65_535, 100));
+        assert!(zstd_worthwhile(65_536, 62_259));
+        assert!(!zstd_worthwhile(65_536, 62_260));
+    }
+
+    #[test]
+    fn issue12_sender_ratio_guard() {
+        // >100:1 would be dropped by the receiver bound: send raw.
+        // frame_len = total-4; original must be <= frame_len*100.
+        assert!(!zstd_worthwhile(1_000_000, 5_004)); // frame 5000, ratio 200
+        assert!(zstd_worthwhile(500_000, 5_004)); // ratio exactly 100
+        assert!(!zstd_worthwhile(500_001, 5_004));
+        // End to end: zeros compress far past 100:1 -> raw (None),
+        // never a frame the receiver would reject.
+        assert!(zstd_compress_payload(&vec![0u8; 1_000_000]).is_none());
+        // And anything we do send satisfies the receiver ratio bound.
+        let wire = zstd_compress_payload(&compressible(300_000)).unwrap();
+        assert!(300_000 <= (wire.len() - 4) * 100);
+    }
+
+    #[test]
+    fn issue12_decompress_bounds_reject() {
+        let data = compressible(200_000);
+        let wire = zstd_compress_payload(&data).unwrap();
+        // Too short / declared 0 / declared over cap.
+        assert!(zstd_decompress_payload(&wire[..4]).is_err());
+        let mut w = wire.clone();
+        w[..4].copy_from_slice(&0u32.to_be_bytes());
+        assert!(zstd_decompress_payload(&w).is_err());
+        let mut w = wire.clone();
+        w[..4].copy_from_slice(&((P2P_MAX_MESSAGE_BYTES + 1) as u32).to_be_bytes());
+        assert!(zstd_decompress_payload(&w).is_err());
+        // Ratio bomb: declared far beyond frame_len*100.
+        let mut w = wire.clone();
+        w[..4].copy_from_slice(&50_000_000u32.to_be_bytes());
+        assert!(zstd_decompress_payload(&w).is_err());
+        // Declared mismatch both ways (ratio still in bounds).
+        let mut w = wire.clone();
+        w[..4].copy_from_slice(&((data.len() - 1) as u32).to_be_bytes());
+        assert!(zstd_decompress_payload(&w).is_err());
+        let mut w = wire.clone();
+        w[..4].copy_from_slice(&((data.len() + 1000) as u32).to_be_bytes());
+        assert!(zstd_decompress_payload(&w).is_err());
+    }
+
+    #[test]
+    fn issue12_decompress_corrupt_truncated_trailing() {
+        let data = compressible(200_000);
+        let wire = zstd_compress_payload(&data).unwrap();
+        // Garbage frame, plausible declared/ratio.
+        let mut w = Vec::new();
+        w.extend_from_slice(&100_000u32.to_be_bytes());
+        w.extend_from_slice(&vec![0xffu8; 2_000]);
+        assert!(zstd_decompress_payload(&w).is_err());
+        // Bit-flipped frame body.
+        let mut w = wire.clone();
+        let mid = w.len() / 2;
+        w[mid] ^= 0xff;
+        assert!(zstd_decompress_payload(&w).is_err());
+        // Truncated frame.
+        assert!(zstd_decompress_payload(&wire[..wire.len() / 2]).is_err());
+        assert!(zstd_decompress_payload(&wire[..wire.len() - 1]).is_err());
+        // Trailing garbage and trailing second frame.
+        let mut w = wire.clone();
+        w.extend_from_slice(b"GARBAGE");
+        assert!(zstd_decompress_payload(&w).is_err());
+        let mut w = wire.clone();
+        w.extend_from_slice(&wire[4..]);
+        assert!(zstd_decompress_payload(&w).is_err());
+    }
+
+    #[test]
+    fn issue12_negotiation_parse_matrix() {
+        assert!(hello_zstd_codec(&json!({"codecs": ["zstd1"]})));
+        assert!(hello_zstd_codec(&json!({"codecs": ["gzip", "zstd1"]})));
+        assert!(hello_zstd_codec(
+            &json!({"codecs": ["a","b","c","d","e","f","g","zstd1"]})
+        ));
+        for hello in [
+            json!({}),
+            json!({"codecs": null}),
+            json!({"codecs": "zstd1"}),
+            json!({"codecs": []}),
+            json!({"codecs": ["gzip"]}),
+            json!({"codecs": ["ZSTD1"]}),
+            json!({"codecs": ["zstd1 "]}),
+            json!({"codecs": ["zstd2"]}),
+            json!({"codecs": [1, "zstd1"]}),
+            json!({"codecs": [["zstd1"]]}),
+            json!({"codecs": {"zstd1": true}}),
+            // Over the 8-entry cap even though zstd1 is present.
+            json!({"codecs": ["a","b","c","d","e","f","g","h","zstd1"]}),
+        ] {
+            assert!(!hello_zstd_codec(&hello), "must be legacy: {hello}");
+        }
     }
 }
